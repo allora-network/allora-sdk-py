@@ -168,7 +168,7 @@ wheels = [
 
 [[package]]
 name = "allora-sdk"
-version = "1.5.0rc1"
+version = "1.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

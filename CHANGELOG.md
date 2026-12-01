@@ -2,7 +2,7 @@
 
 # CHANGELOG
 
-## Unreleased
+## v1.5.0
 
 - Gas: the submission retry ladder is now **non-compounding** — each attempt scales the *original* estimate (`1.0 / 1.15 / 1.30`) instead of multiplying the previous, already-escalated limit. The worker `InsertWorkerPayloadRequest` default is lowered `250000 -> 220000`. Together this removes the `300k -> 390k -> 624k` worker ladder: worst-case reservation −45%, first attempt −12%. Out-of-gas and landed-seed suggestions are applied on the next attempt and retained as floors against lower later ladder values.
 - Payload submissions expire at the end of their submission window. Workers and forecasters set `timeout_height = nonce + topic.worker_submission_window`; reputers set `nonce + topic.ground_truth_lag + extra_lag + topic.epoch_length`, with `extra_lag = (-ground_truth_lag) mod epoch_length`. The height is omitted when the topic read fails or those fields are missing, and the next submission retries the read. `AlloraWorker` calls `submit(nonce, None)` and `TxManager` reads the account sequence. A closed window surfaces as `TxExpiredError` (`sdk` code 30) and the nonce is recorded.
@@ -14,7 +14,7 @@
 - Added `get_topic(topic_id)` (catalog scan + best-effort `latest_network_inference`); `TopicNotFoundError` when the id is missing.
 - Documented wire contract in `docs/FORGE_API_RESPONSE_SHAPES.md`.
 
-## v1.5.0
+## v1.4.0-rc.4
 
 - **Breaking:** `AlloraAPIClient` retargets from Upshot `/v2` to the Forge API Gateway (`https://api.developer.allora.network`). Constructor requires a `forge_sk_…` key (no embedded default; legacy `UP-…` keys rejected). Default network path is `mainnet`.
 - **Breaking:** Removed public exports `ChainID`, `TopicsResponse`, `APIResponse`, and methods `fetch_api_response()` / `get_request_url()`. `Fetcher` now takes `(method, url, headers)` and requires `aclose()`.
