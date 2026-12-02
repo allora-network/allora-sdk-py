@@ -15,7 +15,6 @@ import requests
 import logging
 from typing import Any, Generic, Optional, AsyncIterator, TypeVar
 
-from allora_sdk.rpc_client.protos.cosmos.auth.v1beta1 import QueryAccountInfoRequest
 from allora_sdk.rpc_client.protos.cosmos.bank.v1beta1 import QueryBalanceRequest
 import async_timeout
 
@@ -415,7 +414,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 [MIN_POLLING_INTERVAL_SECS, DEFAULT_POLLING_INTERVAL_SECS].
             max_unfulfilled_nonces: Maximum number of nonces to process per cycle
             lock: if multiple AlloraWorkers are using the same address, pass the same asyncio.Lock to all of them to avoid account sequence issues
-            shared_sequence: Optional shared next-sequence hint (same object for all same-wallet workers)
+            shared_sequence: Optional shared next-sequence hint bound onto each worker's TxManager (same object for all same-wallet workers)
             submit_hold_timeout_secs: Cap on one submission cycle while holding the lock, including user predict/loss code
             debug: Enable debug logging
         """
@@ -423,6 +422,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             raise ValueError("no use_case provided")
         if client is None:
             raise ValueError('no client provided')
+        if shared_sequence is not None:
+            tx_manager = getattr(client, "tx_manager", None)
+            if tx_manager is None:
+                raise ValueError("shared_sequence requires a client with a tx_manager")
+            tx_manager.shared_sequence = shared_sequence
 
         self._initialized = False
         self._init_lock = asyncio.Lock()
@@ -453,7 +457,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
 
         self.submitted_nonces = TimestampOrderedSet()
         self._submit_lock = lock if lock is not None else asyncio.Lock()
-        self._shared_sequence = shared_sequence
 
         setup_sdk_logging(debug=debug)
 
@@ -1046,34 +1049,13 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         logger.info(f"   Topic {self.topic_id}: unfulfilled nonces: {nonces_str}")
         logger.info(f"   Our unfulfilled nonces: {new_nonces_str}")
 
-        def _note_sequence_outcome(account_seq: Optional[int], result: object) -> None:
-            if self._shared_sequence is None or account_seq is None:
-                return
-            from allora_sdk.rpc_client.tx_manager import AccountSequenceMismatchError
-
-            if isinstance(result, AlreadySubmittedError):
-                self._shared_sequence.observe_consumed(account_seq)
-            elif isinstance(result, TxTimeoutError):
-                self._shared_sequence.reset()
-            elif isinstance(result, AccountSequenceMismatchError):
-                self._shared_sequence.reset()
-            elif isinstance(result, TxError):
-                if getattr(result, "tx_hash", None):
-                    self._shared_sequence.observe_consumed(account_seq)
-                else:
-                    self._shared_sequence.reset()
-            elif isinstance(result, Exception):
-                self._shared_sequence.reset()
-            elif result:
-                self._shared_sequence.observe_consumed(account_seq)
-
         async def submit(nonce: int, account_seq: Optional[int]):
             result = None
             try:
                 # Each use case resolves its own topic and sizes its payload
                 # timeout from it, so the worker no longer carries the topic.
+                # Account sequence (including any shared hint) is owned by TxManager.
                 result = await self.use_case.submit(nonce, account_seq)
-                _note_sequence_outcome(account_seq, result)
                 if isinstance(result, AlreadySubmittedError):
                     logger.info(f"⚠️ Already submitted for this epoch: topic_id={self.topic_id} nonce={nonce} code={result.code}")
                     self.submitted_nonces.add(nonce)
@@ -1158,29 +1140,12 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             if not self._ctx or self._ctx.is_cancelled():
                 break
 
-            account_seq_hint: Optional[int] = None
-            if self._shared_sequence is not None:
-                # Re-query per nonce under the submit lock so a lagging indexer
-                # cannot reuse a just-consumed sequence across same-wallet workers.
-                account_info = await self.client.auth.query.account_info(
-                    QueryAccountInfoRequest(address=self.address)
-                )
-                if not account_info or not account_info.info:
-                    logger.error(f"❌ Could not check account sequence for {self.address}")
-                    return
-                chain_sequence = account_info.info.sequence
-                account_seq_hint = self._shared_sequence.next_base(chain_sequence)
-                if account_seq_hint != chain_sequence:
-                    logger.info(
-                        f"   Topic {self.topic_id}: using shared sequence hint "
-                        f"{account_seq_hint} (chain reported {chain_sequence})"
-                    )
-
-            # Without a shared hint, leave account_seq None so TxManager resolves
-            # (and re-resolves on retries). Precomputing base_sequence + i goes
-            # stale when an earlier submission ends without consuming a sequence.
+            # TxManager resolves the account sequence at build time (and
+            # re-resolves it on its retries), applying any shared sequence hint
+            # there. Precomputing base_sequence + i here goes stale whenever an
+            # earlier submission ends without consuming a sequence.
             logger.info(f"👉 Found new nonce {nonce} for topic {self.topic_id}, submitting...")
-            await submit(nonce, account_seq_hint)
+            await submit(nonce, None)
 
 
     def _select_sequential_nonce(self, open_nonces: set[int], event_nonce: Optional[int]) -> set[int]:
