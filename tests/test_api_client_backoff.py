@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import socket
+import ssl
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import Dict, List, Optional, Union
 
 import aiohttp
+from aiohttp.client_reqrep import ConnectionKey
 import pytest
 
 from allora_sdk.api_client import (
@@ -262,6 +265,9 @@ async def test_max_attempts_returns_last_response():
     assert len(sleep.delays) == MAX_ATTEMPTS - 1
 
 
+_CONN_KEY = ConnectionKey("gateway.example", 443, True, True, None, None, None)
+
+
 def _wrapped(cause: BaseException) -> APIError:
     """What DefaultFetcher raises for a transport failure."""
     try:
@@ -281,6 +287,16 @@ def _wrapped(cause: BaseException) -> APIError:
         _wrapped(aiohttp.ServerTimeoutError("read timeout")),
         _wrapped(asyncio.TimeoutError()),
         _wrapped(aiohttp.ClientOSError(errno.ECONNRESET, "Connection reset by peer")),
+        _wrapped(
+            aiohttp.ClientConnectorError(
+                _CONN_KEY, OSError(errno.ECONNREFUSED, "Connection refused")
+            )
+        ),
+        _wrapped(
+            aiohttp.ClientConnectorError(
+                _CONN_KEY, OSError(errno.ETIMEDOUT, "Connection timed out")
+            )
+        ),
         ConnectionRefusedError(),
         ConnectionResetError(),
         EOFError(),
@@ -301,6 +317,17 @@ async def test_transient_transport_errors_are_retried(error):
     [
         APIError(status_code=200, message="response body exceeds limit"),
         _wrapped(aiohttp.InvalidURL("not a url")),
+        _wrapped(
+            aiohttp.ClientConnectorDNSError(
+                _CONN_KEY, socket.gaierror(socket.EAI_NONAME, "unknown host")
+            )
+        ),
+        _wrapped(
+            aiohttp.ClientConnectorSSLError(
+                _CONN_KEY, ssl.SSLError("certificate verify failed")
+            )
+        ),
+        _wrapped(ssl.SSLError("handshake failure")),
         ValueError("bad"),
     ],
 )

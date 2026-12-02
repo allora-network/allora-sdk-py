@@ -46,7 +46,7 @@ DEFAULT_JITTER = 0.1
 MAX_ATTEMPTS = 5
 
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
-_TRANSIENT_ERRNOS = frozenset({errno.ECONNREFUSED, errno.ECONNRESET})
+_TRANSIENT_ERRNOS = frozenset({errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT})
 _TRANSIENT_TYPES = (
     TimeoutError,
     asyncio.TimeoutError,
