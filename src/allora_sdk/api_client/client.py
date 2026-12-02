@@ -297,9 +297,14 @@ class AlloraAPIClient:
         timeout: float = 30.0,
         fetcher: Optional[Fetcher] = None,
     ) -> None:
-        if api_key is None:
+        if not isinstance(api_key, str):
             raise ValueError("ALLORA_API_KEY is required (forge_sk_…)")
-        api_key = str(api_key).strip()
+        if any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F
+            for ch in api_key
+        ):
+            raise ValueError("API key must not contain control characters")
+        api_key = api_key.strip()
         if not api_key:
             raise ValueError("ALLORA_API_KEY is required (forge_sk_…)")
         if not api_key.startswith(FORGE_API_KEY_PREFIX):

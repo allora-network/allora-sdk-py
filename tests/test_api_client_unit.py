@@ -53,6 +53,24 @@ def test_constructor_rejects_empty_and_legacy_key():
         AlloraAPIClient("UP-deadbeef")
 
 
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "forge_sk_secret\r\nX-Injected: 1",
+        "forge_sk_secret\n",
+        "forge_sk_secret\r",
+        "forge_sk_secret\x00",
+        "forge_sk_secret\t",
+        "forge_sk_secret\x7f",
+        "forge_sk_secret\u0085",
+    ],
+)
+def test_constructor_rejects_control_chars_without_echoing_key(bad_key):
+    with pytest.raises(ValueError, match="control characters") as exc_info:
+        AlloraAPIClient(bad_key)
+    assert "forge_sk_secret" not in str(exc_info.value)
+
+
 def test_constructor_defaults_and_overrides():
     client = AlloraAPIClient("forge_sk_test")
     assert client.base_url == DefaultAPIBaseURL
