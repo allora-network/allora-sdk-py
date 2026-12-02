@@ -356,6 +356,7 @@ error classes (including `InsufficientBalanceError`) from `allora_sdk.api_client
 |----------------|-------|
 | 402 | `InsufficientBalanceError` |
 | 404 on a topic route | `TopicNotFoundError` when `code` is `topic_not_found`, else `APIError` |
+| `get_topic` id missing from catalog (no HTTP 404) | `TopicNotFoundError` |
 | 429 | `RateLimitError` (`retry_after` seconds from the header or body, or `None`) |
 | other, including 401 and 404 from `/topics` | `APIError` |
 
