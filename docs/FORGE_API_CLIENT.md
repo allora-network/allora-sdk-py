@@ -45,6 +45,35 @@ while True:
 
 Historical access needs a minimum account balance.
 
+## Retries
+
+Off by default. Opt in with a `Backoff` (same semantics as the Go SDK's
+`WithBackoff` / `WithDefaultBackoff`):
+
+```python
+from allora_sdk.api_client import AlloraAPIClient, Backoff
+
+client = AlloraAPIClient("forge_sk_…", backoff=Backoff.default())
+# or: backoff=Backoff(base_delay=0.5, max_delay=10.0, jitter=0.2)
+```
+
+- Only idempotent requests are retried (every client call is a GET), at most
+  5 attempts in total.
+- Retried: 408, 429, every 5xx, and transient transport errors (connection
+  refused or reset, server disconnect, timeouts). Never retried: 401, 402,
+  404 and other 4xx.
+- The wait starts at `base_delay`, doubles after each retry, is capped at
+  `max_delay`, and is scaled by a random factor in `[1 - jitter, 1 + jitter]`.
+- A positive `Retry-After` header (seconds or HTTP date), or else the body's
+  `retry_after`, replaces the wait and may exceed `max_delay`.
+- No wait is started that would end more than `timeout` seconds after the
+  call began.
+- Cancelling the task stops retrying at once. After the last attempt you get
+  the same typed error as without retries.
+
+The retry loop lives in `BackoffFetcher`, which wraps any `Fetcher`; the
+client wraps its fetcher (default or custom) when `backoff` is set.
+
 ## Errors
 
 Gateway, transport, and response-decoding errors subclass `APIError` (which subclasses `AlloraAPIError`). `APIError.code` is the gateway's machine-readable error code, or `None`. Invalid local arguments (API key, network, `topic_id`, `limit`, or `cursor`) raise `ValueError` before any HTTP call. Import gateway error classes (including `InsufficientBalanceError`) from `allora_sdk.api_client` (distinct from `allora_sdk.rpc_client.tx_manager.InsufficientBalanceError`).

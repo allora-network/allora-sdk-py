@@ -1,3 +1,4 @@
+from .backoff import Backoff, BackoffFetcher
 from .client import (
     AlloraAPIClient,
     DefaultAPIBaseURL,
@@ -30,6 +31,8 @@ __all__ = [
     "AlloraAPIClient",
     "AlloraAPIError",
     "APIError",
+    "Backoff",
+    "BackoffFetcher",
     "DefaultAPIBaseURL",
     "DefaultFetcher",
     "Fetcher",

@@ -24,6 +24,7 @@ from urllib.parse import urlencode, urljoin
 import aiohttp
 from pydantic import BaseModel, ValidationError
 
+from .backoff import Backoff, BackoffFetcher
 from .errors import (
     APIError,
     AlloraAPIError,
@@ -286,6 +287,12 @@ class AlloraAPIClient:
 
     Requires a Developer Portal key (``forge_sk_…``). Requests use
     ``Authorization: Bearer {api_key}``.
+
+    Retries are off by default. Pass ``backoff=Backoff.default()`` (or a
+    ``Backoff(base_delay, max_delay, jitter)``) to retry transient failures;
+    see ``allora_sdk.api_client.backoff``. ``timeout`` then also caps the
+    retry budget: no wait is started that would end more than ``timeout``
+    seconds after the call began (Go bounds retries by its client timeout).
     """
 
     def __init__(
@@ -296,6 +303,7 @@ class AlloraAPIClient:
         network: Network | str = Network.MAINNET,
         timeout: float = 30.0,
         fetcher: Optional[Fetcher] = None,
+        backoff: Optional[Backoff] = None,
     ) -> None:
         if not isinstance(api_key, str):
             raise ValueError("ALLORA_API_KEY is required (forge_sk_…)")
@@ -325,6 +333,10 @@ class AlloraAPIClient:
         self.fetcher: Fetcher = (
             fetcher if fetcher is not None else DefaultFetcher(timeout=timeout)
         )
+        if backoff is not None:
+            self.fetcher = BackoffFetcher(
+                self.fetcher, backoff, total_timeout=timeout
+            )
 
     async def __aenter__(self) -> AlloraAPIClient:
         return self
