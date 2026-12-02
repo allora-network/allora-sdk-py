@@ -352,8 +352,8 @@ All errors subclass `APIError` (and `AlloraAPIError`):
 | Gateway status | Error |
 |----------------|-------|
 | 402 | `InsufficientBalanceError` |
-| 404 on a topic route | `TopicNotFoundError` (`APIError` if `code` is `network_not_enabled`) |
-| 429 | `RateLimitError` (`retry_after` seconds, or `None`) |
+| 404 on a topic route | `TopicNotFoundError` if `code` is `topic_not_found` or absent, else `APIError` |
+| 429 | `RateLimitError` (`retry_after` seconds from the header or body, or `None`) |
 | other, including 401 and 404 from `/topics` | `APIError` |
 
 ### Breaking changes (wire shapes) — unreleased

@@ -13,7 +13,6 @@ from typing import (
     Mapping,
     Optional,
     Protocol,
-    Tuple,
     Type,
     TypeVar,
     Union,
@@ -72,12 +71,14 @@ def _require_topic_id(topic_id: object) -> int:
     return topic_id
 
 
-def _parse_retry_after(value: Optional[str]) -> Optional[float]:
-    """Parse a delta-seconds ``Retry-After`` header; other forms yield ``None``."""
-    if value is None:
+def _parse_retry_after(value: object) -> Optional[float]:
+    """Parse delta-seconds (header string or JSON number); other forms yield ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (str, int, float)):
         return None
     try:
-        seconds = float(value.strip())
+        seconds = float(value.strip() if isinstance(value, str) else value)
     except ValueError:
         return None
     if not math.isfinite(seconds) or seconds < 0:
@@ -91,17 +92,33 @@ def _header(headers: Mapping[str, str], name: str) -> Optional[str]:
     return next((v for k, v in headers.items() if k.lower() == wanted), None)
 
 
-def _error_fields(body: Union[bytes, bytearray]) -> Tuple[str, str]:
-    """Extract ``(error, code)`` from a gateway error body; missing fields are ``""``."""
+@dataclass
+class _ErrorBody:
+    """Fields of a gateway error body ``{"error", "code", "retry_after"}``."""
+
+    message: str = ""
+    code: Optional[str] = None
+    retry_after: object = None
+
+
+def _parse_error_body(body: Union[bytes, bytearray]) -> _ErrorBody:
+    """Decode a gateway error body; any missing or malformed field is left empty."""
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return "", ""
+        return _ErrorBody()
     if not isinstance(parsed, dict):
-        return "", ""
+        return _ErrorBody()
     err, code = parsed.get("error"), parsed.get("code")
-    message = "" if err is None else err if isinstance(err, str) else str(err)
-    return message, code if isinstance(code, str) else ""
+    return _ErrorBody(
+        message="" if err is None else err if isinstance(err, str) else str(err),
+        code=code if isinstance(code, str) and code else None,
+        retry_after=parsed.get("retry_after"),
+    )
+
+
+# 404 codes that mean "topic not found"; ``None`` is a body without ``code``.
+_TOPIC_NOT_FOUND_CODES = frozenset({None, "topic_not_found"})
 
 
 def _status_error(
@@ -110,24 +127,34 @@ def _status_error(
     """Map a non-200 gateway response to the shared SDK error type.
 
     404 means "topic not found" only on topic-scoped routes (``topic_id`` set)
-    and only when the body's ``code`` is not ``network_not_enabled``.
+    and only when the body's ``code`` is ``topic_not_found`` or absent.
     """
-    message, code = _error_fields(result.body)
+    err = _parse_error_body(result.body)
     if result.status == 402:
-        return InsufficientBalanceError(message=message, body=body_text)
+        return InsufficientBalanceError(
+            message=err.message, body=body_text, code=err.code
+        )
     if (
         result.status == 404
         and topic_id is not None
-        and code != "network_not_enabled"
+        and err.code in _TOPIC_NOT_FOUND_CODES
     ):
-        return TopicNotFoundError(topic_id, message=message, body=body_text)
-    if result.status == 429:
-        return RateLimitError(
-            retry_after=_parse_retry_after(_header(result.headers, "Retry-After")),
-            message=message,
-            body=body_text,
+        return TopicNotFoundError(
+            topic_id, message=err.message, body=body_text, code=err.code
         )
-    return APIError(status_code=result.status, message=message, body=body_text)
+    if result.status == 429:
+        retry_after = _parse_retry_after(_header(result.headers, "Retry-After"))
+        if retry_after is None:
+            retry_after = _parse_retry_after(err.retry_after)
+        return RateLimitError(
+            retry_after=retry_after,
+            message=err.message,
+            body=body_text,
+            code=err.code,
+        )
+    return APIError(
+        status_code=result.status, message=err.message, body=body_text, code=err.code
+    )
 
 
 def _parse_model(model: Type[_T], data: object, *, what: str) -> _T:

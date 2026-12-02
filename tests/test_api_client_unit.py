@@ -417,6 +417,9 @@ async def test_404_from_topics_list_is_plain_api_error():
     ("code", "expected"),
     [
         ("network_not_enabled", APIError),
+        ("invalid_network", APIError),
+        ("network_not_supported", APIError),
+        ("invalid_topic_id", APIError),
         ("topic_not_found", TopicNotFoundError),
         (None, TopicNotFoundError),
     ],
@@ -435,6 +438,66 @@ async def test_404_code_on_topic_route(code, expected):
             await call
         assert type(exc_info.value) is expected
         assert exc_info.value.status_code == 404
+        assert exc_info.value.code == code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "expected_type", "expected_code"),
+    [
+        (402, {"error": "x", "code": "insufficient_balance"}, InsufficientBalanceError, "insufficient_balance"),
+        (500, {"error": "x", "code": "internal"}, APIError, "internal"),
+        (500, {"error": "x"}, APIError, None),
+        (500, {"error": "x", "code": ""}, APIError, None),
+        (500, {"error": "x", "code": 7}, APIError, None),
+    ],
+)
+async def test_api_error_exposes_code(status, body, expected_type, expected_code):
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(content=body, status_code=status),
+    )
+    client = make_client(server)
+    with pytest.raises(APIError) as exc_info:
+        await client.get_network_inference(72)
+    assert type(exc_info.value) is expected_type
+    assert exc_info.value.code == expected_code
+
+
+def test_api_error_code_defaults_to_none():
+    assert APIError(status_code=500).code is None
+    assert TopicNotFoundError(72).code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "body", "expected"),
+    [
+        ({"Retry-After": "12"}, {"retry_after": 30}, 12.0),
+        ({}, {"retry_after": 30}, 30.0),
+        ({}, {"retry_after": 2.5}, 2.5),
+        ({}, {"retry_after": "4"}, 4.0),
+        ({}, {"retry_after": -1}, None),
+        ({}, {"retry_after": True}, None),
+        ({}, {"retry_after": None}, None),
+        ({"Retry-After": "soon"}, {"retry_after": 9}, 9.0),
+    ],
+)
+async def test_rate_limit_retry_after_body_fallback(headers, body, expected):
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(
+            content={"error": "rate limit exceeded", **body},
+            status_code=429,
+            headers=headers,
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after == expected
 
 
 @pytest.mark.asyncio

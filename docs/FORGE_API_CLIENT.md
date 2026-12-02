@@ -48,13 +48,13 @@ Historical access needs a minimum account balance.
 
 ## Errors
 
-All errors subclass `APIError`, which subclasses `AlloraAPIError`.
+All errors subclass `APIError`, which subclasses `AlloraAPIError`. `APIError.code` is the gateway's machine-readable error code, or `None`.
 
 | Gateway status | Error |
 |----------------|-------|
 | 402 | `InsufficientBalanceError` |
-| 404 from `get_network_inference` / `get_historical_inferences` | `TopicNotFoundError` (with `topic_id`), unless the body's `code` is `network_not_enabled` |
-| 429 | `RateLimitError` (`retry_after` seconds from `Retry-After`, or `None`) |
+| 404 from `get_network_inference` / `get_historical_inferences` | `TopicNotFoundError` (with `topic_id`) when the body's `code` is `topic_not_found` or absent; other codes (`network_not_enabled`, `invalid_network`, `network_not_supported`, `invalid_topic_id`) give `APIError` |
+| 429 | `RateLimitError` (`retry_after` seconds from `Retry-After`, else the body's `retry_after`, or `None`) |
 | other non-2xx, including 401 and a 404 from `/topics` (disabled or invalid network) | `APIError` (`status_code`, `message`, `body`) |
 
 Transport failures and unusable 200 bodies raise `APIError` too.
