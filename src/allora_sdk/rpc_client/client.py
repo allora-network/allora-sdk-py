@@ -108,6 +108,7 @@ def resolve_tx_settings_from_env(
     fee_granter: Optional[str] = None,
     max_fees: Optional[int] = None,
     account_sequence_retry_delay: Optional[float] = None,
+    max_retries: Optional[int] = None,
     gas_adjustment: Optional[float] = None,
     base_gas: Optional[int] = None,
     simulate_gas_from_start: Optional[bool] = None,
@@ -128,6 +129,12 @@ def resolve_tx_settings_from_env(
         max_fees = _env_number("MAX_FEES", int)
     if account_sequence_retry_delay is None:
         account_sequence_retry_delay = _env_number("ACCOUNT_SEQUENCE_RETRY_DELAY", float)
+    if max_retries is None:
+        # Prefer unprefixed MAX_RETRIES; ALLORA_MAX_RETRIES is an accepted alias
+        # used by hosting/Flux overlays.
+        max_retries = _env_number("MAX_RETRIES", int)
+        if max_retries is None:
+            max_retries = _env_number("ALLORA_MAX_RETRIES", int)
     if gas_adjustment is None:
         gas_adjustment = _env_number("GAS_ADJUSTMENT", float)
     if base_gas is None:
@@ -138,6 +145,7 @@ def resolve_tx_settings_from_env(
         "fee_granter": fee_granter,
         "max_fees": max_fees,
         "account_sequence_retry_delay": account_sequence_retry_delay,
+        "max_retries": max_retries,
         "gas_adjustment": gas_adjustment,
         "base_gas": base_gas,
         "simulate_gas_from_start": simulate_gas_from_start,
@@ -163,6 +171,7 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -181,8 +190,10 @@ class AlloraRPCClient:
                 a computed fee above this raises MaxFeesExceededError instead of submitting.
             account_sequence_retry_delay: Optional delay in seconds before retrying after an
                 account sequence mismatch.
+            max_retries: Optional default TxManager retry budget for ASM / out-of-gas /
+                insufficient fees (defaults to 2 when unset).
             gas_adjustment: Safety multiplier applied to gas estimates (default 1.2).
-            base_gas: Optional gas limit used instead of the per-message-type defaults when
+            base_gas: Fixed gas limit used instead of the per-message-type defaults when
                 gas cannot be (or is not) simulated. gas_adjustment is applied on top of it,
                 so base_gas=500000 with the default 1.2 adjustment yields gasWanted 600000.
             simulate_gas_from_start: Simulate gas before the first submission attempt (default True);
@@ -243,6 +254,7 @@ class AlloraRPCClient:
                 fee_granter=fee_granter,
                 max_fees=max_fees,
                 account_sequence_retry_delay=account_sequence_retry_delay,
+                max_retries=max_retries,
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
@@ -341,6 +353,7 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -353,6 +366,7 @@ class AlloraRPCClient:
             fee_granter=fee_granter,
             max_fees=max_fees,
             account_sequence_retry_delay=account_sequence_retry_delay,
+            max_retries=max_retries,
             gas_adjustment=gas_adjustment,
             base_gas=base_gas,
             simulate_gas_from_start=simulate_gas_from_start,
@@ -368,6 +382,7 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -380,6 +395,7 @@ class AlloraRPCClient:
             fee_granter=fee_granter,
             max_fees=max_fees,
             account_sequence_retry_delay=account_sequence_retry_delay,
+            max_retries=max_retries,
             gas_adjustment=gas_adjustment,
             base_gas=base_gas,
             simulate_gas_from_start=simulate_gas_from_start,
@@ -394,6 +410,7 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -406,6 +423,7 @@ class AlloraRPCClient:
             fee_granter=fee_granter,
             max_fees=max_fees,
             account_sequence_retry_delay=account_sequence_retry_delay,
+            max_retries=max_retries,
             gas_adjustment=gas_adjustment,
             base_gas=base_gas,
             simulate_gas_from_start=simulate_gas_from_start,
@@ -420,6 +438,7 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -437,6 +456,7 @@ class AlloraRPCClient:
                 fee_granter=fee_granter,
                 max_fees=max_fees,
                 account_sequence_retry_delay=account_sequence_retry_delay,
+                max_retries=max_retries,
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,

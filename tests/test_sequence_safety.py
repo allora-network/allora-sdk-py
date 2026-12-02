@@ -147,6 +147,75 @@ class TestWorkerSubmitLock:
         mock_client.auth.query.account_info.assert_not_awaited()
         assert mock_use_case.submit.await_args_list == [call(101, None), call(202, None)]
 
+    @pytest.mark.asyncio
+    async def test_shared_sequence_survives_stale_chain_query(self):
+        """After a success, the next worker prefers the local hint over a stale chain seq."""
+        from allora_sdk.worker.sequence import SharedAccountSequence
+        from allora_sdk.worker.types import WorkerResult
+
+        shared = SharedAccountSequence()
+        lock = asyncio.Lock()
+
+        mock_use_case = MagicMock()
+        mock_use_case.name.return_value = "reputer"
+        mock_use_case.worker_is_whitelisted = AsyncMock(return_value=True)
+        mock_use_case.requires_sequential_nonces.return_value = False
+        mock_use_case.get_unfulfilled_nonces = AsyncMock(side_effect=[{101}, {202}])
+        mock_use_case.submit = AsyncMock(
+            side_effect=[
+                WorkerResult(submission=MagicMock(), tx_result=MagicMock(txhash="h1")),
+                WorkerResult(submission=MagicMock(), tx_result=MagicMock(txhash="h2")),
+            ]
+        )
+
+        def _client():
+            mock_client = MagicMock()
+            mock_client.raise_for_chain_id_mismatch = AsyncMock(return_value="allora-testnet-1")
+            mock_client.emissions = MagicMock()
+            mock_client.emissions.query = MagicMock()
+            mock_client.emissions.query.get_topic = AsyncMock(
+                return_value=MagicMock(topic=MagicMock(metadata="test"))
+            )
+            mock_client.bank = MagicMock()
+            mock_client.bank.query = MagicMock()
+            mock_client.bank.query.balance = AsyncMock(
+                return_value=MagicMock(balance=MagicMock(amount="1000000000"))
+            )
+            # Always report the pre-submit sequence — simulates indexer lag.
+            mock_client.auth = MagicMock()
+            mock_client.auth.query = MagicMock()
+            mock_client.auth.query.account_info = AsyncMock(
+                return_value=MagicMock(info=MagicMock(sequence=10))
+            )
+            mock_client.network = MagicMock(faucet_url=None)
+            mock_client.events = MagicMock()
+            mock_client.events.subscribe_new_block_events_typed = AsyncMock(return_value="sub-id")
+            mock_client.events.unsubscribe = AsyncMock()
+            return mock_client
+
+        workers = []
+        for topic_id in (92, 93):
+            worker = AlloraWorker(
+                use_case=mock_use_case,
+                client=_client(),
+                address="allo1test",
+                topic_id=topic_id,
+                polling_interval=999,
+                lock=lock,
+                shared_sequence=shared,
+            )
+            worker._initialized = True
+            worker._chain_id = "allora-testnet-1"
+            worker._ctx = Context()
+            worker._queue = asyncio.Queue()
+            workers.append(worker)
+
+        await workers[0]._maybe_submit_impl(workers[0]._ctx)
+        await workers[1]._maybe_submit_impl(workers[1]._ctx)
+
+        assert mock_use_case.submit.await_args_list == [call(101, 10), call(202, 11)]
+        assert shared.next_sequence == 12
+
 
 # ---------------------------------------------------------------------------
 # Reputer: sequence-safe path (payload before stake)
