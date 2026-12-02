@@ -24,18 +24,21 @@ jobs:
   faucet-e2e:
     name: faucet e2e (non-blocking)
     runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'schedule' || github.ref == 'refs/heads/dev' }}
     continue-on-error: true
     permissions:
       contents: read
-    env:
-      ALLORA_API_KEY: ${{ secrets.FAUCET_E2E_API_KEY || secrets.ALLORA_API_KEY }}
-      FORGE_URL: ${{ secrets.FORGE_URL }}
     steps:
       - name: Require the API key secret
-        if: ${{ env.ALLORA_API_KEY == '' }}
+        env:
+          ALLORA_API_KEY: ${{ secrets.FAUCET_E2E_API_KEY || secrets.ALLORA_API_KEY }}
+          FORGE_URL: ${{ secrets.FORGE_URL }}
+        shell: bash
         run: |
-          echo "::error::Neither FAUCET_E2E_API_KEY nor ALLORA_API_KEY is set; the faucet e2e test cannot run."
-          exit 1
+          if [ -z "${ALLORA_API_KEY}" ]; then
+            echo "::error::Neither FAUCET_E2E_API_KEY nor ALLORA_API_KEY is set; the faucet e2e test cannot run."
+            exit 1
+          fi
 
       - uses: actions/checkout@v5
         with:
@@ -61,4 +64,7 @@ jobs:
         run: make codegen
 
       - name: Run faucet e2e test
+        env:
+          ALLORA_API_KEY: ${{ secrets.FAUCET_E2E_API_KEY || secrets.ALLORA_API_KEY }}
+          FORGE_URL: ${{ secrets.FORGE_URL }}
         run: uv run pytest tests -m faucet_e2e -v -rs
