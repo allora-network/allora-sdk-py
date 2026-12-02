@@ -122,7 +122,7 @@ jobs:
                   : 'Integration tests failed (non-blocking)',
                 summary: outcome === 'success'
                   ? 'Live-network integration tests passed.'
-                  : 'Live-network integration tests failed. Merge/deploy is not blocked; check live API availability at https://api.allora.network/v2',
+                  : 'Live-network integration tests failed. Merge/deploy is not blocked; check live API availability at https://api.developer.allora.network',
               },
             });
 

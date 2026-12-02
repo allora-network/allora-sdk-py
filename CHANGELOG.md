@@ -26,6 +26,9 @@
 - **Breaking:** Removed `EmptyInferenceError` — empty inference JSON is a valid `NetworkInference` with default fields (matches Go).
 - Added `get_topic(topic_id)` (catalog scan + best-effort `latest_network_inference`); `TopicNotFoundError` when the id is missing.
 - Documented wire contract in `docs/FORGE_API_RESPONSE_SHAPES.md`.
+- **Breaking:** Removed signed-inference support from the API client. `get_network_inference(topic_id)` no longer takes `evm_chain_id` and never sends that query; `SignatureFormat` is removed; `NetworkInference` no longer has `signature`, `evm_chain_id`, `consumer_address`, `vector_signature`, `vector_signature_public` or `signature_extra_data`. Transaction signing in the RPC client and workers is unchanged.
+- Added `get_historical_inferences(topic_id, *, limit=None, cursor=None)` → `HistoricalInferencesPage` for `GET /{network}/historical/inference/{topic_id}`. Rows are newest first; pass `pagination.next_cursor` as `cursor` for the next page. Needs a minimum account balance.
+- Gateway HTTP errors map to typed subclasses of `APIError`: 402 → `InsufficientBalanceError` (new), 404 → `TopicNotFoundError`, 429 → `RateLimitError` (new, `retry_after` seconds from `Retry-After`); others, including 401, stay `APIError`. `TopicNotFoundError.topic_id` is `None` when the 404 was not for one topic.
 
 ## v1.4.0-rc.4
 

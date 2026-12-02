@@ -7,12 +7,21 @@ from .client import (
     HTTPResult,
     MAX_API_RESPONSE_BYTES,
 )
-from .errors import APIError, AlloraAPIError, TopicNotFoundError
+from .errors import (
+    APIError,
+    AlloraAPIError,
+    InsufficientBalanceError,
+    RateLimitError,
+    TopicNotFoundError,
+)
 from .models import (
+    HistoricalInference,
+    HistoricalInferencesPage,
+    HistoricalMetadata,
+    HistoricalPagination,
     LabeledValue,
     Network,
     NetworkInference,
-    SignatureFormat,
     Topic,
     WorkerInference,
 )
@@ -25,12 +34,17 @@ __all__ = [
     "DefaultFetcher",
     "Fetcher",
     "FORGE_API_KEY_PREFIX",
+    "HistoricalInference",
+    "HistoricalInferencesPage",
+    "HistoricalMetadata",
+    "HistoricalPagination",
     "HTTPResult",
+    "InsufficientBalanceError",
     "LabeledValue",
     "MAX_API_RESPONSE_BYTES",
     "Network",
     "NetworkInference",
-    "SignatureFormat",
+    "RateLimitError",
     "Topic",
     "TopicNotFoundError",
     "WorkerInference",

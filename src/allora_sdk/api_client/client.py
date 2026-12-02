@@ -1,10 +1,11 @@
-"""Forge HTTP client — API Gateway (topics + inferences)."""
+"""Forge HTTP client — API Gateway (topics, inferences, historical inferences)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import (
     Dict,
@@ -22,11 +23,17 @@ from urllib.parse import urlencode, urljoin
 import aiohttp
 from pydantic import BaseModel, ValidationError
 
-from .errors import APIError, AlloraAPIError, TopicNotFoundError
+from .errors import (
+    APIError,
+    AlloraAPIError,
+    InsufficientBalanceError,
+    RateLimitError,
+    TopicNotFoundError,
+)
 from .models import (
+    HistoricalInferencesPage,
     Network,
     NetworkInference,
-    SignatureFormat,
     Topic,
     TopicsResponse,
 )
@@ -64,24 +71,55 @@ def _require_topic_id(topic_id: object) -> int:
     return topic_id
 
 
-def _resolve_evm_chain_id(value: object) -> str:
-    """Normalize SignatureFormat / int / str into a gateway ``evm_chain_id`` value."""
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Parse a delta-seconds ``Retry-After`` header; other forms yield ``None``."""
     if value is None:
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
+def _header(headers: Mapping[str, str], name: str) -> Optional[str]:
+    """Case-insensitive header lookup."""
+    wanted = name.lower()
+    return next((v for k, v in headers.items() if k.lower() == wanted), None)
+
+
+def _error_message(body: Union[bytes, bytearray]) -> str:
+    """Extract the gateway's ``{"error": "..."}`` message, if any."""
+    try:
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return ""
-    if isinstance(value, SignatureFormat):
-        value = value.value
-    if isinstance(value, bool):
+    if not isinstance(parsed, dict):
         return ""
-    if isinstance(value, int):
-        return str(value)
-    text = str(value).strip()
-    if not text:
+    err = parsed.get("error")
+    if err is None:
         return ""
-    if "-" in text:
-        suffix = text.rsplit("-", 1)[-1]
-        if suffix.isdigit():
-            return suffix
-    return text
+    return err if isinstance(err, str) else str(err)
+
+
+def _status_error(
+    result: HTTPResult, body_text: str, topic_id: Optional[int]
+) -> APIError:
+    """Map a non-200 gateway response to the shared SDK error type."""
+    message = _error_message(result.body)
+    if result.status == 402:
+        return InsufficientBalanceError(message=message, body=body_text)
+    if result.status == 404:
+        return TopicNotFoundError(topic_id, message=message, body=body_text)
+    if result.status == 429:
+        return RateLimitError(
+            retry_after=_parse_retry_after(_header(result.headers, "Retry-After")),
+            message=message,
+            body=body_text,
+        )
+    return APIError(status_code=result.status, message=message, body=body_text)
 
 
 def _parse_model(model: Type[_T], data: object, *, what: str) -> _T:
@@ -175,7 +213,8 @@ class AlloraAPIClient:
 
     - ``get_all_topics()``
     - ``get_topic(topic_id)``
-    - ``get_network_inference(topic_id, …)``
+    - ``get_network_inference(topic_id)``
+    - ``get_historical_inferences(topic_id, limit=…, cursor=…)``
 
     Requires a Developer Portal key (``forge_sk_…``). Requests use
     ``Authorization: Bearer {api_key}``.
@@ -250,26 +289,77 @@ class AlloraAPIClient:
             return match
         return match.model_copy(update={"latest_network_inference": inf})
 
-    async def get_network_inference(
-        self,
-        topic_id: int,
-        evm_chain_id: Optional[Union[SignatureFormat, str, int]] = None,
-    ) -> NetworkInference:
-        """Fetch the flat Forge gateway inference payload for a topic.
+    async def get_network_inference(self, topic_id: int) -> NetworkInference:
+        """Fetch the latest network inference for a topic.
 
-        ``evm_chain_id`` is optional. When omitted, no ``evm_chain_id`` query is
-        sent and ``signature`` is typically empty. When set, accepts a
-        ``SignatureFormat``, raw chain id (``8453`` / ``\"8453\"``), or legacy
-        slug (``ethereum-11155111``).
+        Args:
+            topic_id: Topic id.
+
+        Returns:
+            The flat gateway inference payload.
+
+        Raises:
+            TopicNotFoundError: The gateway answered 404.
+            InsufficientBalanceError: The gateway answered 402.
+            RateLimitError: The gateway answered 429.
+            APIError: Any other failure.
         """
         topic_id = _require_topic_id(topic_id)
-        query: Dict[str, str] = {}
-        chain = _resolve_evm_chain_id(evm_chain_id)
-        if chain:
-            query["evm_chain_id"] = chain
-
-        data = await self._get(f"{self.network.value}/inference/{topic_id}", query)
+        data = await self._get(
+            f"{self.network.value}/inference/{topic_id}", topic_id=topic_id
+        )
         return _parse_model(NetworkInference, data, what="inference payload")
+
+    async def get_historical_inferences(
+        self,
+        topic_id: int,
+        *,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+    ) -> HistoricalInferencesPage:
+        """Fetch one page of past network inferences for a topic, newest first.
+
+        To read further back, pass the page's ``pagination.next_cursor`` as
+        ``cursor`` until it is ``None``. The gateway leaves out the most recent
+        inferences and caps how far back it reads.
+
+        Args:
+            topic_id: Topic id.
+            limit: Rows per page. The gateway uses its default when omitted
+                and caps large values.
+            cursor: ``pagination.next_cursor`` from the previous page. Omit it
+                for the first page.
+
+        Returns:
+            One page of rows with metadata and pagination.
+
+        Raises:
+            InsufficientBalanceError: The account balance is too low for
+                historical access (402).
+            TopicNotFoundError: The gateway answered 404.
+            RateLimitError: The gateway answered 429.
+            APIError: Any other failure.
+        """
+        topic_id = _require_topic_id(topic_id)
+        if limit is not None and (
+            not isinstance(limit, int) or isinstance(limit, bool) or limit < 1
+        ):
+            raise ValueError(f"limit must be a positive int, got {limit!r}")
+
+        query: Dict[str, str] = {}
+        if limit is not None:
+            query["limit"] = str(limit)
+        if cursor:
+            query["cursor"] = cursor
+
+        data = await self._get(
+            f"{self.network.value}/historical/inference/{topic_id}",
+            query,
+            topic_id=topic_id,
+        )
+        return _parse_model(
+            HistoricalInferencesPage, data, what="historical inference page"
+        )
 
     def _url(self, path: str, query: Optional[Dict[str, str]] = None) -> str:
         url = urljoin(self.base_url + "/", path.lstrip("/"))
@@ -281,7 +371,11 @@ class AlloraAPIClient:
         return f"{url}?{urlencode(filtered)}"
 
     async def _get(
-        self, path: str, query: Optional[Dict[str, str]] = None
+        self,
+        path: str,
+        query: Optional[Dict[str, str]] = None,
+        *,
+        topic_id: Optional[int] = None,
     ) -> object:
         headers = {
             "Accept": "application/json",
@@ -306,22 +400,7 @@ class AlloraAPIClient:
         body_text = result.body.decode("utf-8", errors="replace")
 
         if result.status != 200:
-            message = ""
-            try:
-                parsed = json.loads(result.body)
-                if isinstance(parsed, dict):
-                    err = parsed.get("error")
-                    if isinstance(err, str):
-                        message = err
-                    elif err is not None:
-                        message = str(err)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                pass
-            raise APIError(
-                status_code=result.status,
-                message=message,
-                body=body_text,
-            )
+            raise _status_error(result, body_text, topic_id)
 
         if not result.body:
             return _EMPTY_BODY

@@ -1,6 +1,18 @@
-"""Forge API client errors."""
+"""Forge API client errors.
+
+Gateway HTTP status mapping (shared with the Go and TypeScript SDKs):
+
+- 402 → ``InsufficientBalanceError``
+- 404 → ``TopicNotFoundError``
+- 429 → ``RateLimitError`` (``retry_after`` from the ``Retry-After`` header)
+- any other non-2xx (including 401) → ``APIError``
+
+Every error subclasses ``APIError`` and therefore ``AlloraAPIError``.
+"""
 
 from __future__ import annotations
+
+from typing import Optional
 
 
 class AlloraAPIError(Exception):
@@ -29,11 +41,46 @@ class APIError(AlloraAPIError):
 
 
 class TopicNotFoundError(APIError):
-    """Raised when ``get_topic`` cannot find the id in the gateway catalog."""
+    """The topic does not exist.
 
-    def __init__(self, topic_id: int) -> None:
+    Raised by ``get_topic`` when the id is missing from the catalog, and for any
+    gateway HTTP 404. ``topic_id`` is the id the request asked for, or ``None``
+    when the request was not scoped to a topic.
+    """
+
+    def __init__(
+        self,
+        topic_id: Optional[int],
+        message: str = "",
+        body: str = "",
+    ) -> None:
         self.topic_id = topic_id
         super().__init__(
             status_code=404,
-            message=f"topic not found: topic_id={topic_id}",
+            message=message or f"topic not found: topic_id={topic_id}",
+            body=body,
         )
+
+
+class InsufficientBalanceError(APIError):
+    """Gateway HTTP 402: the account balance is too low for this request."""
+
+    def __init__(self, message: str = "", body: str = "") -> None:
+        super().__init__(status_code=402, message=message, body=body)
+
+
+class RateLimitError(APIError):
+    """Gateway HTTP 429: too many requests.
+
+    ``retry_after`` is the ``Retry-After`` header in seconds, or ``None`` when
+    the header is absent or not a number of seconds.
+    """
+
+    def __init__(
+        self,
+        retry_after: Optional[float] = None,
+        message: str = "",
+        body: str = "",
+    ) -> None:
+        self.retry_after = retry_after
+        super().__init__(status_code=429, message=message, body=body)

@@ -118,11 +118,7 @@ GATEWAY_INFERENCE_72 = {
     "timestamp_ms": 1784025644244,
     "network_inference": "66780000000000",
     "network_inference_normalized": "0.00006678",
-    "signature": "0xabc",
     "token_decimals": 18,
-    "evm_chain_id": 8453,
-    "consumer_address": "0xconsumer",
-    "vector_signature": "0xvec",
     "cached_at": "2026-07-14T10:40:45Z",
     "is_stale": False,
 }
@@ -152,14 +148,35 @@ DOCUMENTED_NETWORK_INFERENCE = {
     "network_inference_normalized": "0.00006678",
     "token_decimals": 18,
     "timestamp": 1784025644,
-    "signature": "0xabc",
     "confidence_interval_percentiles": ["0.25"],
     "confidence_interval_percentiles_normalized": ["0.25"],
     "confidence_interval_values": ["0.00006"],
     "confidence_interval_values_normalized": ["0.00006"],
-    "evm_chain_id": 8453,
-    "consumer_address": "0xconsumer",
-    "vector_signature": "0xvec",
-    "vector_signature_public": "0xpub",
-    "signature_extra_data": "",
+}
+
+# Mirrors the gateway historical controller FetchResponse.
+GATEWAY_HISTORICAL_72 = {
+    "metadata": {
+        "network": "testnet",
+        "topic_id": 72,
+        "label_names": ["y"],
+        "outlier_resistant": True,
+    },
+    "inferences": [
+        {
+            "timestamp_utc": "2026-07-14T10:40:00.123456789Z",
+            "height_tx": 5000,
+            "nonce": 4990,
+            "combined_value": ["0.00006678"],
+            "naive_value": ["0.00006"],
+        },
+        {
+            "timestamp_utc": "2026-07-14T10:35:00Z",
+            "height_tx": 4280,
+            "nonce": 4270,
+            "combined_value": ["0.00006601"],
+            "naive_value": ["0.00005990"],
+        },
+    ],
+    "pagination": {"limit": 2, "next_cursor": "4270", "rows_returned": 2},
 }

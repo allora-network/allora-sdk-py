@@ -28,7 +28,8 @@
    {DefaultAPIBaseURL}              {DefaultDataAPIBaseURL}
    /{network}/topics                /datasets/
    /{network}/inference/{id}        /datasets/search/?ticker=
-                                    /rows/?…
+   /{network}/historical/           /rows/?…
+     inference/{id}
 ```
 
 | Constant | Default |
@@ -92,8 +93,6 @@ There is **no** single-topic gateway route yet: `GetTopic(id)` scans the catalog
 
 ## 2. Network inference — `GET /{network}/inference/{topic_id}`
 
-Optional query: `evm_chain_id=<uint|slug>` (consumer signatures).
-
 ### `NetworkInference` (public SDK type = flat gateway JSON)
 
 ```json
@@ -119,16 +118,10 @@ Optional query: `evm_chain_id=<uint|slug>` (consumer signatures).
   "network_inference_normalized": "0.00006678",
   "token_decimals": 18,
   "timestamp": 1784025644,
-  "signature": "0x…",
   "confidence_interval_percentiles": ["…"],
   "confidence_interval_percentiles_normalized": ["…"],
   "confidence_interval_values": ["…"],
-  "confidence_interval_values_normalized": ["…"],
-  "evm_chain_id": 8453,
-  "consumer_address": "0x…",
-  "vector_signature": "0x…",
-  "vector_signature_public": "0x…",
-  "signature_extra_data": ""
+  "confidence_interval_values_normalized": ["…"]
 }
 ```
 
@@ -144,6 +137,52 @@ Optional query: `evm_chain_id=<uint|slug>` (consumer signatures).
 |-------------------|------------------|
 | `network_inference_normalized` | `network_inference` (base units) |
 | `confidence_interval_values_normalized` | raw CI values when decimals matter |
+
+The gateway can also return consumer-signature fields (`signature`,
+`evm_chain_id`, `consumer_address`, `vector_signature*`,
+`signature_extra_data`). SDKs do not decode them and do not send the
+`evm_chain_id` query.
+
+---
+
+## 2b. Historical inference — `GET /{network}/historical/inference/{topic_id}`
+
+Query (both optional):
+
+| Param | Type | Meaning |
+|-------|------|---------|
+| `limit` | positive int | Rows per page. Server default when omitted; server caps large values. |
+| `cursor` | int64 (decimal string) | `pagination.next_cursor` from the previous page. Omit for the first page. |
+
+Rows are newest first. The gateway leaves out the most recent inferences and
+caps how far back it reads. The account needs a minimum balance; otherwise the
+gateway returns 402 `{"error":"insufficient balance for historical access"}`.
+
+### `HistoricalInferencesPage`
+
+```json
+{
+  "metadata": {
+    "network": "mainnet",
+    "topic_id": 72,
+    "label_names": ["y"],
+    "outlier_resistant": true
+  },
+  "inferences": [
+    {
+      "timestamp_utc": "2026-07-14T10:40:00.123456789Z",
+      "height_tx": 5000,
+      "nonce": 4990,
+      "combined_value": ["0.00006678"],
+      "naive_value": ["0.00006"]
+    }
+  ],
+  "pagination": { "limit": 100, "next_cursor": "4990", "rows_returned": 1 }
+}
+```
+
+`combined_value` / `naive_value` are aligned by position with
+`metadata.label_names`. `next_cursor` is `null` on the last page.
 
 ---
 
@@ -243,7 +282,8 @@ Either aggregate top-level OHLC **or** nested `values`:
 |------------|-----|----------------------|
 | List topics | `GetTopics()` → stream of `Topic` | `get_all_topics` / `getAllTopics` → `Topic[]` (one name per SDK) |
 | One topic + best-effort inference | `GetTopic(id)` → `Topic` | `get_topic` |
-| Full inference | `GetNetworkInference(id, …)` → `NetworkInference` | `get_network_inference` |
+| Full inference | `GetNetworkInference(id)` → `NetworkInference` | `get_network_inference` |
+| Historical inference page | `GetHistoricalInferences(id, limit, cursor)` → page | `get_historical_inferences` / `getHistoricalInferences` |
 | One candle page | `GetCandles(query)` → `CandlePage` | `get_candles` |
 | All candle pages | `IterCandles(query)` | async iterator / generator |
 | Datasets | `ListDatasets`, `FindDatasetsByTicker` | same |
@@ -256,10 +296,12 @@ Go/reference constructor: require API key; dual base URLs (gateway + Atlas); def
 
 | Sentinel / kind | When |
 |-----------------|------|
-| Topic not found | id missing from catalog |
+| Topic not found | id missing from catalog, or gateway HTTP 404 |
+| Insufficient balance | gateway HTTP 402 |
+| Rate limited | gateway HTTP 429; carries `Retry-After` seconds when present |
 | Dataset not found | ticker search empty |
 | Ambiguous ticker | multiple datasets, no unique 1m pick |
-| HTTP non-2xx | wrap status + body; 4xx = caller fault, 5xx/429/408 retryable when transport retries |
+| HTTP non-2xx (other, including 401) | wrap status + body; 4xx = caller fault, 5xx/429/408 retryable when transport retries |
 
 ---
 

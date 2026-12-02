@@ -18,6 +18,8 @@ import pytest_asyncio
 from allora_sdk.api_client import (
     AlloraAPIClient,
     DefaultAPIBaseURL,
+    HistoricalInferencesPage,
+    InsufficientBalanceError,
     Network,
     NetworkInference,
     Topic,
@@ -75,3 +77,21 @@ async def test_get_network_inference(client: AlloraAPIClient):
         topic_id,
         inference.network_inference_normalized,
     )
+
+
+@requires_api_key
+@pytest.mark.asyncio
+async def test_get_historical_inferences(client: AlloraAPIClient):
+    """A funded key gets a page; an underfunded key gets InsufficientBalanceError."""
+    topics = await client.get_all_topics()
+    assert topics
+    topic_id = topics[0].id
+
+    try:
+        page = await client.get_historical_inferences(topic_id, limit=5)
+    except InsufficientBalanceError as exc:
+        logger.info("historical topic=%s insufficient balance: %s", topic_id, exc)
+        return
+    assert isinstance(page, HistoricalInferencesPage)
+    assert page.pagination.rows_returned == len(page.inferences)
+    assert len(page.inferences) <= 5
