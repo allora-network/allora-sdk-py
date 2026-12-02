@@ -4,7 +4,7 @@ Gateway HTTP status mapping (shared with the Go and TypeScript SDKs):
 
 - 402 → ``InsufficientBalanceError``
 - 404 on a topic-scoped route → ``TopicNotFoundError`` when the body's
-  ``code`` is ``topic_not_found`` or absent; any other ``code`` (for example
+  ``code`` is ``topic_not_found``; absent or any other ``code`` (for example
   ``network_not_enabled``, ``invalid_network``, ``network_not_supported``,
   ``invalid_topic_id``) stays ``APIError``
 - 429 → ``RateLimitError`` (``retry_after`` from the ``Retry-After`` header,

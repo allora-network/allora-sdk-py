@@ -52,7 +52,7 @@ All errors subclass `APIError`, which subclasses `AlloraAPIError`. `APIError.cod
 | Gateway status | Error |
 |----------------|-------|
 | 402 | `InsufficientBalanceError` |
-| 404 from `get_network_inference` / `get_historical_inferences` | `TopicNotFoundError` (with `topic_id`) when the body's `code` is `topic_not_found` or absent; other codes (`network_not_enabled`, `invalid_network`, `network_not_supported`, `invalid_topic_id`) give `APIError` |
+| 404 from `get_network_inference` / `get_historical_inferences` | `TopicNotFoundError` (with `topic_id`) when the body's `code` is `topic_not_found`; absent or other codes (`network_not_enabled`, `invalid_network`, `network_not_supported`, `invalid_topic_id`) give `APIError` |
 | 429 | `RateLimitError` (`retry_after` seconds from `Retry-After`, else the body's `retry_after`, or `None`) |
 | other non-2xx, including 401 and a 404 from `/topics` (disabled or invalid network) | `APIError` (`status_code`, `message`, `body`) |
 

@@ -371,23 +371,22 @@ def test_error_types_share_base():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "headers", "expected"),
+    ("status", "body", "headers", "expected"),
     [
-        (401, {}, APIError),
-        (402, {}, InsufficientBalanceError),
-        (404, {}, TopicNotFoundError),
-        (429, {"Retry-After": "7"}, RateLimitError),
-        (500, {}, APIError),
-        (503, {}, APIError),
+        (401, {"error": "boom"}, {}, APIError),
+        (402, {"error": "boom"}, {}, InsufficientBalanceError),
+        (404, {"error": "boom"}, {}, APIError),
+        (404, {"error": "boom", "code": "topic_not_found"}, {}, TopicNotFoundError),
+        (429, {"error": "boom"}, {"Retry-After": "7"}, RateLimitError),
+        (500, {"error": "boom"}, {}, APIError),
+        (503, {"error": "boom"}, {}, APIError),
     ],
 )
-async def test_status_error_mapping(status, headers, expected):
+async def test_status_error_mapping(status, body, headers, expected):
     server = MockServer()
     server.on(
         "/testnet/historical/inference/72",
-        lambda r: JSONResponse(
-            content={"error": "boom"}, status_code=status, headers=headers
-        ),
+        lambda r: JSONResponse(content=body, status_code=status, headers=headers),
     )
     client = make_client(server)
     with pytest.raises(APIError) as exc_info:
@@ -402,7 +401,10 @@ async def test_404_carries_topic_id():
     server = MockServer()
     server.on(
         "/testnet/inference/999999",
-        lambda r: JSONResponse(content={"error": "unknown topic"}, status_code=404),
+        lambda r: JSONResponse(
+            content={"error": "unknown topic", "code": "topic_not_found"},
+            status_code=404,
+        ),
     )
     client = make_client(server)
     with pytest.raises(TopicNotFoundError) as exc_info:
@@ -416,7 +418,10 @@ async def test_404_from_topics_list_is_plain_api_error():
     server = MockServer()
     server.on(
         "/testnet/topics",
-        lambda r: JSONResponse(content={"error": "invalid network"}, status_code=404),
+        lambda r: JSONResponse(
+            content={"error": "invalid network", "code": "topic_not_found"},
+            status_code=404,
+        ),
     )
     client = make_client(server)
     with pytest.raises(APIError) as exc_info:
@@ -427,17 +432,19 @@ async def test_404_from_topics_list_is_plain_api_error():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("code", "expected"),
+    ("code", "expected", "expected_code"),
     [
-        ("network_not_enabled", APIError),
-        ("invalid_network", APIError),
-        ("network_not_supported", APIError),
-        ("invalid_topic_id", APIError),
-        ("topic_not_found", TopicNotFoundError),
-        (None, TopicNotFoundError),
+        ("network_not_enabled", APIError, "network_not_enabled"),
+        ("invalid_network", APIError, "invalid_network"),
+        ("network_not_supported", APIError, "network_not_supported"),
+        ("invalid_topic_id", APIError, "invalid_topic_id"),
+        ("topic_not_found", TopicNotFoundError, "topic_not_found"),
+        (None, APIError, None),
+        ("", APIError, None),
+        (7, APIError, None),
     ],
 )
-async def test_404_code_on_topic_route(code, expected):
+async def test_404_code_on_topic_route(code, expected, expected_code):
     body = {"error": "nope"} if code is None else {"error": "nope", "code": code}
     server = MockServer()
     for path in ("/testnet/inference/72", "/testnet/historical/inference/72"):
@@ -451,7 +458,7 @@ async def test_404_code_on_topic_route(code, expected):
             await call
         assert type(exc_info.value) is expected
         assert exc_info.value.status_code == 404
-        assert exc_info.value.code == code
+        assert exc_info.value.code == expected_code
 
 
 @pytest.mark.asyncio

@@ -115,8 +115,8 @@ def _parse_error_body(body: Union[bytes, bytearray]) -> _ErrorBody:
     )
 
 
-# 404 codes that mean "topic not found"; ``None`` is a body without ``code``.
-_TOPIC_NOT_FOUND_CODES = frozenset({None, "topic_not_found"})
+# 404 codes that mean "topic not found"; absent/other codes stay plain APIError.
+_TOPIC_NOT_FOUND_CODES = frozenset({"topic_not_found"})
 
 
 def _status_error(
@@ -125,7 +125,7 @@ def _status_error(
     """Map a non-200 gateway response to the shared SDK error type.
 
     404 means "topic not found" only on topic-scoped routes (``topic_id`` set)
-    and only when the body's ``code`` is ``topic_not_found`` or absent.
+    and only when the body's ``code`` is ``"topic_not_found"``.
     """
     err = _parse_error_body(result.body)
     if result.status == 402:
