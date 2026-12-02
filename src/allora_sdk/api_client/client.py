@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from dataclasses import dataclass
 from typing import (
     Dict,
@@ -268,6 +269,16 @@ class AlloraAPIClient:
             raise ValueError(
                 f"unsupported network {network!r} (want testnet|mainnet|offchain)"
             ) from exc
+
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValueError(
+                f"timeout must be a finite non-negative number, got {timeout!r}"
+            )
 
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")

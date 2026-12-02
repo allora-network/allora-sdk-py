@@ -71,6 +71,19 @@ class Backoff:
     max_delay: float = DEFAULT_MAX_DELAY
     jitter: float = DEFAULT_JITTER
 
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("base_delay", self.base_delay),
+            ("max_delay", self.max_delay),
+            ("jitter", self.jitter),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"{name} must be a finite number, got {value!r}")
+
     @classmethod
     def default(cls) -> Backoff:
         """Base 1 s, max 30 s, jitter 0.1 (Go's ``WithDefaultBackoff``)."""
@@ -207,6 +220,15 @@ class BackoffFetcher:
         random: Callable[[], float] = _random.random,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if total_timeout is not None and (
+            isinstance(total_timeout, bool)
+            or not isinstance(total_timeout, (int, float))
+            or not math.isfinite(total_timeout)
+            or total_timeout < 0
+        ):
+            raise ValueError(
+                f"total_timeout must be a finite non-negative number, got {total_timeout!r}"
+            )
         self.inner = inner
         self.backoff = backoff
         self.total_timeout = total_timeout

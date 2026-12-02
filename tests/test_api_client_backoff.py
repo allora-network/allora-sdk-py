@@ -97,6 +97,29 @@ def test_backoff_defaults_match_go():
     assert MAX_ATTEMPTS == 5
 
 
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), float("-inf"), True]
+)
+def test_backoff_rejects_non_finite_config(bad):
+    with pytest.raises(ValueError, match="base_delay"):
+        Backoff(base_delay=bad)
+    with pytest.raises(ValueError, match="max_delay"):
+        Backoff(max_delay=bad)
+    with pytest.raises(ValueError, match="jitter"):
+        Backoff(jitter=bad)
+    with pytest.raises(ValueError, match="total_timeout"):
+        BackoffFetcher(ScriptedFetcher(response(200)), total_timeout=bad)
+    with pytest.raises(ValueError, match="timeout"):
+        AlloraAPIClient("forge_sk_test", timeout=bad, backoff=Backoff.default())
+
+
+def test_total_timeout_rejects_negative():
+    with pytest.raises(ValueError, match="total_timeout"):
+        BackoffFetcher(ScriptedFetcher(response(200)), total_timeout=-0.5)
+    with pytest.raises(ValueError, match="timeout"):
+        AlloraAPIClient("forge_sk_test", timeout=-1.0, backoff=Backoff.default())
+
+
 @pytest.mark.asyncio
 async def test_delay_doubles_and_caps_at_max():
     inner = ScriptedFetcher(*[response(500)] * 4, response(200))
