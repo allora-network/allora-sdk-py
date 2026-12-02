@@ -22,7 +22,7 @@
 - **Breaking:** `AlloraWorker` now calls `submit(nonce, None)` for every nonce. Custom `UseCase` implementations must handle `account_seq=None` — the built-in actors pass it through and `TxManager` resolves the sequence at build time; a use case that signs its own txs must resolve it itself.
 - A nonce whose block is not produced yet is retried instead of failing the epoch: when a query fails with the chain's `INVALID_ARGUMENT` "bigger then the chain length" response (the event stream can deliver a nonce before the node answering queries has produced the block), the worker keeps the nonce open and the existing polling / window-event cycle retries it, mirroring `TxTimeoutError`. Other errors still record the nonce.
 - **Breaking:** Public Forge HTTP types are now native gateway wire shapes (aligned with Go): `Topic` uses `id` / `metadata` (not `topic_id` / `topic_name`); inference is flat `NetworkInference` (removed nested `Inference` / `InferenceData`).
-- **Breaking:** `get_inference_by_topic_id(...)` replaced by `get_network_inference(topic_id, evm_chain_id=None)`. Decode returns the wire model as-is (no emptiness remap / `topic_id` backfill).
+- **Breaking:** `get_inference_by_topic_id(...)` replaced by `get_network_inference(topic_id)`. Decode returns the wire model as-is (no emptiness remap / `topic_id` backfill).
 - **Breaking:** Removed `EmptyInferenceError` — empty inference JSON is a valid `NetworkInference` with default fields (matches Go).
 - Added `get_topic(topic_id)` (single-call catalog scan, returns plain `Topic`); `TopicNotFoundError` when the id is missing.
 - Documented wire contract in `docs/FORGE_API_RESPONSE_SHAPES.md`.
