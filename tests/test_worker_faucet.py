@@ -20,7 +20,7 @@ import pytest
 import requests
 
 from allora_sdk.rpc_client.config import DEFAULT_FORGE_URL, AlloraNetworkConfig
-from allora_sdk.worker.faucet import FaucetOutcome, ForgeFaucet, _parse_time
+from allora_sdk.worker.faucet import FaucetOutcome, ForgeFaucet, MAX_RETRY_AFTER_SECS, _parse_time
 from allora_sdk.worker.worker import FAUCET_REQUEST_BELOW_UALLO, AlloraWorker
 
 # Synthetic address: bech32 of bytes 1..20, not a real wallet.
@@ -144,7 +144,7 @@ async def test_no_api_key_sends_nothing_and_warns_once(caplog: pytest.LogCapture
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "https://developer.allora.network" in warnings[0]
-    assert "https://forge.allora.network/faucet" in warnings[0]
+    assert f"{FORGE}/faucet" in warnings[0]
 
 
 @pytest.mark.asyncio
@@ -745,3 +745,53 @@ def test_markexpr_selects_faucet_e2e_only_positively(markexpr: str, expected: bo
         item.add_marker.assert_not_called()
     else:
         item.add_marker.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_default_forge_url_logs_production_manual_faucet_page(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ALLORA_API_KEY", raising=False)
+    worker = _worker(api_key=None, forge_url=DEFAULT_FORGE_URL)
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        outcome, _, _ = await _run(worker)
+    assert outcome == FaucetOutcome.NO_API_KEY
+    assert any("https://forge.allora.network/faucet" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_retry_after", ["inf", "-inf", "nan"])
+async def test_non_finite_retry_after_falls_back_to_default_cooldown(bad_retry_after: str) -> None:
+    worker = _worker()
+    before = time.time()
+    outcome, _, _ = await _run(
+        worker, post=_http(429, {"error": "rate limited"}, {"Retry-After": bad_retry_after})
+    )
+    assert outcome == FaucetOutcome.QUOTA_EXHAUSTED
+    assert before + 3500 <= worker._faucet_not_before <= time.time() + 3700
+
+
+@pytest.mark.asyncio
+async def test_huge_retry_after_is_capped_to_24_hours() -> None:
+    worker = _worker()
+    before = time.time()
+    outcome, _, _ = await _run(
+        worker, post=_http(429, {"error": "rate limited"}, {"Retry-After": "999999999"})
+    )
+    assert outcome == FaucetOutcome.QUOTA_EXHAUSTED
+    assert before + MAX_RETRY_AFTER_SECS - 5 <= worker._faucet_not_before <= time.time() + MAX_RETRY_AFTER_SECS + 5
+
+
+@pytest.mark.asyncio
+async def test_log_faucet_task_result_includes_exception_type(caplog: pytest.LogCaptureFixture) -> None:
+    async def boom() -> None:
+        raise TimeoutError()
+
+    task = asyncio.create_task(boom())
+    with pytest.raises(TimeoutError):
+        await task
+
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        AlloraWorker._log_faucet_task_result(task)
+
+    assert any("TimeoutError" in r.getMessage() for r in caplog.records)

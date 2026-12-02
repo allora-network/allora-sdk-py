@@ -44,10 +44,10 @@ from allora_sdk.worker.autostake import AutoStakeConfig
 from allora_sdk.worker.faucet import (
     DEVELOPER_PORTAL_URL,
     FORGE_API_KEY_PREFIX,
-    FORGE_FAUCET_PAGE_URL,
     FaucetOutcome,
     FaucetResponse,
     ForgeFaucet,
+    faucet_page_url,
     is_valid_api_key_chars,
 )
 from allora_sdk.worker.types import (
@@ -90,8 +90,8 @@ DEFAULT_MAX_UNFULFILLED_REPUTER_NONCES = 10
 DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS = 30 * 60
 
 # Testnet auto-funding. A wallet below this balance asks the Forge faucet for a
-# payout. 1e8 uallo (1e-10 ALLO; ALLO has 18 decimals) covers roughly a dozen
-# worker submissions at testnet's default fee settings, so the request goes out
+# payout. 1e8 uallo (1e-10 ALLO; ALLO has 18 decimals) covers ~30 submissions
+# at STANDARD (~12 at PRIORITY) at testnet's default fee settings, so the request goes out
 # while the worker can still submit. A faucet payout (1 ALLO = 1e18 uallo at the
 # time of writing) lifts the wallet far past it, so polling stops as soon as the
 # balance rises rather than waiting for any particular level.
@@ -757,19 +757,20 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if balance >= FAUCET_REQUEST_BELOW_UALLO:
             return FaucetOutcome.SKIPPED
 
+        manual_url = faucet_page_url(forge_url)
         if not self.api_key:
             self._faucet_disabled = True
             logger.warning(
                 f"    Wallet balance is low ({format_allo_from_uallo(balance)}) and no API key is set, so the worker "
                 f"cannot request testnet ALLO. Pass api_key= or set ALLORA_API_KEY to a forge_sk_ key from "
-                f"{DEVELOPER_PORTAL_URL}, or fund {self.address} manually at {FORGE_FAUCET_PAGE_URL}"
+                f"{DEVELOPER_PORTAL_URL}, or fund {self.address} manually at {manual_url}"
             )
             return FaucetOutcome.NO_API_KEY
         if not self.api_key.startswith(FORGE_API_KEY_PREFIX):
             self._faucet_disabled = True
             logger.warning(
                 f"    The API key is not a {FORGE_API_KEY_PREFIX} key, so the Forge faucet will not accept it. "
-                f"Get a key at {DEVELOPER_PORTAL_URL}, or fund {self.address} manually at {FORGE_FAUCET_PAGE_URL}"
+                f"Get a key at {DEVELOPER_PORTAL_URL}, or fund {self.address} manually at {manual_url}"
             )
             return FaucetOutcome.INVALID_API_KEY
         if not is_valid_api_key_chars(self.api_key):
@@ -777,7 +778,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             logger.warning(
                 f"    The API key contains invalid characters (whitespace or control characters), so the Forge faucet "
                 f"cannot use it. Get a valid key at {DEVELOPER_PORTAL_URL}, or fund {self.address} manually at "
-                f"{FORGE_FAUCET_PAGE_URL}"
+                f"{manual_url}"
             )
             return FaucetOutcome.INVALID_API_KEY
 
@@ -862,7 +863,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
     async def _handle_faucet_refusal(self, faucet: ForgeFaucet, resp: FaucetResponse) -> FaucetOutcome:
         """Log a refused faucet request and decide when, if ever, to ask again."""
         now = time.time()
-        manual = f"fund {self.address} manually at {FORGE_FAUCET_PAGE_URL}"
+        manual = f"fund {self.address} manually at {faucet_page_url(faucet.base_url)}"
 
         if resp.outcome == FaucetOutcome.INVALID_API_KEY:
             self._faucet_disabled = True
@@ -923,7 +924,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return
         exc = task.exception()
         if exc is not None:
-            logger.warning(f"Faucet check failed: {exc}")
+            logger.warning(f"Faucet check failed: {type(exc).__name__}: {exc}")
 
 
     def _detect_environment(self) -> str:

@@ -16,6 +16,7 @@ The calls here are synchronous (``requests``); the worker runs them in a thread.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -24,14 +25,15 @@ from typing import Any, Optional
 
 import requests
 
+from allora_sdk.api_client import FORGE_API_KEY_PREFIX as FORGE_API_KEY_PREFIX
 from allora_sdk.rpc_client.config import validate_forge_url
 
 logger = logging.getLogger("allora_sdk")
 
-FORGE_API_KEY_PREFIX = "forge_sk_"
 FORGE_FAUCET_PAGE_URL = "https://forge.allora.network/faucet"
 DEVELOPER_PORTAL_URL = "https://developer.allora.network"
 FAUCET_HTTP_TIMEOUT_SECS = 15.0
+MAX_RETRY_AFTER_SECS = 24 * 60 * 60
 
 
 class FaucetOutcome(Enum):
@@ -219,15 +221,24 @@ def _details_next_available_at(body: Any) -> Optional[datetime]:
     return _parse_time(details.get("next_available_at"))
 
 
+def faucet_page_url(base_url: Optional[str] = None) -> str:
+    """Manual funding page URL derived from ``base_url``, falling back to production Forge."""
+    cleaned = (base_url or "").strip().rstrip("/")
+    return f"{cleaned}/faucet" if cleaned else FORGE_FAUCET_PAGE_URL
+
+
 def _retry_after_secs(resp: requests.Response) -> Optional[float]:
     """Retry-After in seconds, as sent by Forge's per-route rate limiter."""
     raw = resp.headers.get("Retry-After") if resp.headers else None
     if not raw:
         return None
     try:
-        return max(0.0, float(raw))
+        secs = float(raw)
     except ValueError:
         return None
+    if not math.isfinite(secs):
+        return None
+    return min(float(MAX_RETRY_AFTER_SECS), max(0.0, secs))
 
 
 _RFC3339_RE = re.compile(
