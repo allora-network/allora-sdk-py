@@ -706,3 +706,42 @@ async def test_faucet_top_up_is_not_spawned_during_shutdown() -> None:
     await asyncio.wait_for(worker._cleanup(ctx), timeout=2.0)
     assert not spawned_during_cleanup
     assert worker._faucet_task is None
+
+
+@pytest.mark.parametrize(
+    "markexpr,expected",
+    [
+        ("", False),
+        ("   ", False),
+        ("asyncio", False),
+        ("not faucet_e2e", False),
+        ("not faucet_e2e or asyncio", False),
+        ("asyncio or not faucet_e2e", False),
+        ("not (faucet_e2e and asyncio)", False),
+        ("not (faucet_e2e or integration)", False),
+        ("not faucet_e2e and integration", False),
+        ("faucet_e2e_other", False),
+        ("faucet_e2e and (", False),
+        ("faucet_e2e", True),
+        ("faucet_e2e and asyncio", True),
+        ("faucet_e2e or integration", True),
+        ("faucet_e2e and not slow", True),
+        ("not (not faucet_e2e)", True),
+        ("not (not faucet_e2e or slow)", True),
+        ("faucet_e2e(env='dev') and asyncio", True),
+    ],
+)
+def test_markexpr_selects_faucet_e2e_only_positively(markexpr: str, expected: bool) -> None:
+    from .conftest import markexpr_selects_marker, pytest_collection_modifyitems
+
+    assert markexpr_selects_marker(markexpr, "faucet_e2e") is expected
+
+    item = Mock()
+    item.keywords = {"faucet_e2e": True, "asyncio": True}
+    config = Mock()
+    config.option = Mock(markexpr=markexpr)
+    pytest_collection_modifyitems(config, [item])
+    if expected:
+        item.add_marker.assert_not_called()
+    else:
+        item.add_marker.assert_called_once()
