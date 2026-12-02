@@ -419,6 +419,70 @@ async def test_transport_error_on_last_attempt_is_raised():
 
 
 @pytest.mark.asyncio
+async def test_base_delay_above_max_delay_caps_first_retry():
+    inner = ScriptedFetcher(response(503), response(503), response(200))
+    fetcher, sleep = make_fetcher(
+        inner, Backoff(base_delay=10.0, max_delay=2.0, jitter=0.0)
+    )
+    result = await fetcher.fetch("GET", URL, {})
+    assert result.status == 200
+    assert inner.calls == 3
+    assert sleep.delays == [2.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_backoff_counter_advances_after_server_delay():
+    inner = ScriptedFetcher(
+        response(429, headers={"Retry-After": "5"}),
+        response(503),
+        response(503),
+        response(200),
+    )
+    fetcher, sleep = make_fetcher(
+        inner, Backoff(base_delay=1.0, max_delay=10.0, jitter=0.0)
+    )
+    result = await fetcher.fetch("GET", URL, {})
+    assert result.status == 200
+    assert inner.calls == 4
+    assert sleep.delays == [5.0, 2.0, 4.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total_timeout", [None, 30.0])
+async def test_cancellation_mid_inner_fetch_stops_retrying(total_timeout):
+    started = asyncio.Event()
+    calls = 0
+
+    class SlowFetch:
+        async def fetch(
+            self, method: str, url: str, headers: Dict[str, str]
+        ) -> HTTPResult:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await asyncio.sleep(3600)
+            return response(200)
+
+        async def aclose(self) -> None:
+            return None
+
+    sleep = FakeSleep()
+    fetcher = BackoffFetcher(
+        SlowFetch(),
+        Backoff.default(),
+        total_timeout=total_timeout,
+        sleep=sleep,
+    )
+    task = asyncio.create_task(fetcher.fetch("GET", URL, {}))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == 1
+    assert sleep.delays == []
+
+
+@pytest.mark.asyncio
 async def test_cancellation_mid_backoff_stops_retrying():
     inner = ScriptedFetcher(response(503), response(200))
     sleeping = asyncio.Event()
