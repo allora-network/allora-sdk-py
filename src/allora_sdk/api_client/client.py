@@ -408,8 +408,17 @@ class AlloraAPIClient:
         query: Dict[str, str] = {}
         if limit is not None:
             query["limit"] = str(limit)
-        if cursor:
-            query["cursor"] = cursor
+        if cursor is not None:
+            if not isinstance(cursor, str):
+                raise ValueError(
+                    f"cursor must be a non-empty string, got {cursor!r}"
+                )
+            trimmed_cursor = cursor.strip()
+            if not trimmed_cursor:
+                raise ValueError(
+                    f"cursor must be a non-empty string, got {cursor!r}"
+                )
+            query["cursor"] = trimmed_cursor
 
         data = await self._get(
             f"{self.network.value}/historical/inference/{topic_id}",

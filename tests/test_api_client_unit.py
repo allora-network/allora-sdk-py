@@ -731,15 +731,23 @@ async def test_get_historical_inferences_sends_limit_and_cursor():
     assert page.inferences == []
     assert page.pagination.next_cursor is None
 
+    await client.get_historical_inferences(72, cursor="  opaque_tok== ")
+    assert seen["params"] == {"cursor": "opaque_tok=="}
+
 
 @pytest.mark.asyncio
 async def test_get_historical_inferences_rejects_bad_args():
-    client = make_client(MockServer())
+    server = MockServer()
+    client = make_client(server)
     with pytest.raises(ValueError, match="non-negative int"):
         await client.get_historical_inferences(-1)
     for bad in (0, -5, True, "10"):
         with pytest.raises(ValueError, match="limit must be a positive int"):
             await client.get_historical_inferences(72, limit=bad)  # type: ignore[arg-type]
+    for bad_cursor in ("", "   ", "\t\n", 123):
+        with pytest.raises(ValueError, match="cursor must be a non-empty string"):
+            await client.get_historical_inferences(72, cursor=bad_cursor)  # type: ignore[arg-type]
+    assert server.requests == []
 
 
 @pytest.mark.asyncio
