@@ -830,8 +830,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 f"{FAUCET_RETRY_AFTER_UNAVAILABLE_SECS // 60} min. Meanwhile, {manual}"
             )
         else:
-            self._faucet_disabled = True
-            logger.warning(f"    The faucet refused the request (HTTP {resp.status_code}: {resp.message}). {manual}")
+            self._faucet_not_before = now + FAUCET_RETRY_AFTER_DISABLED_SECS
+            logger.warning(
+                f"    The faucet refused the request (HTTP {resp.status_code}: {resp.message}); retrying in "
+                f"{FAUCET_RETRY_AFTER_DISABLED_SECS // 60} min. Meanwhile, {manual}"
+            )
         return resp.outcome
 
 

@@ -44,13 +44,13 @@ class FaucetOutcome(Enum):
     NO_API_KEY = "no_api_key"
     """No ``forge_sk_`` key is configured, so no request was sent."""
     INVALID_API_KEY = "invalid_api_key"
-    """The key was refused (401/403), or is not a ``forge_sk_`` key."""
+    """The key was refused (401), or is not a ``forge_sk_`` key."""
     QUOTA_EXHAUSTED = "quota_exhausted"
     """The faucet answered 429: this user, address or network has used its allowance."""
     DISABLED = "disabled"
     """The faucet routes are not enabled at this Forge URL (404)."""
     UNAVAILABLE = "unavailable"
-    """The faucet could not take the request: wallet below its reserve (503), another 5xx, or a network error."""
+    """The faucet could not take the request: timeout (408), wallet below its reserve (503), another 5xx, or a network error."""
     REJECTED = "rejected"
     """The faucet refused the request itself (another 4xx, e.g. an invalid address)."""
 
@@ -170,7 +170,7 @@ def _classify(resp: requests.Response) -> FaucetResponse:
     if status == 202:
         request_id = body.get("id") if isinstance(body, dict) else None
         return FaucetResponse(FaucetOutcome.PENDING, status, "queued", request_id=request_id)
-    if status in (401, 403):
+    if status == 401:
         return FaucetResponse(FaucetOutcome.INVALID_API_KEY, status, message)
     if status == 404:
         return FaucetResponse(FaucetOutcome.DISABLED, status, message)

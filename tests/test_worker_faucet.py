@@ -464,3 +464,31 @@ async def test_408_is_classified_as_unavailable_and_cools_down() -> None:
     assert outcome == FaucetOutcome.UNAVAILABLE
     assert worker._faucet_not_before > time.time()
     assert not worker._faucet_disabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,body,expected_msg",
+    [
+        (403, {"error": "ACCOUNT_INACTIVE: account is inactive"}, "ACCOUNT_INACTIVE"),
+        (400, {"error": "not a valid Allora address"}, "not a valid Allora address"),
+    ],
+)
+async def test_403_and_other_rejected_4xx_cool_down_instead_of_disabling(
+    caplog: pytest.LogCaptureFixture, status: int, body: dict[str, str], expected_msg: str
+) -> None:
+    worker = _worker()
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        outcome, _, _ = await _run(worker, post=_http(status, body))
+        again, post2, _ = await _run(worker)
+
+    assert outcome == FaucetOutcome.REJECTED
+    assert not worker._faucet_disabled
+    assert worker._faucet_not_before > time.time()
+    assert again == FaucetOutcome.SKIPPED
+    post2.assert_not_called()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert expected_msg in warnings[0]
+    assert "check the key" not in warnings[0].lower()
+    assert "rejected the api key" not in warnings[0].lower()
