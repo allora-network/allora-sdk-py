@@ -47,7 +47,7 @@ Historical access needs a minimum account balance.
 
 ## Errors
 
-All errors subclass `APIError`, which subclasses `AlloraAPIError`. `APIError.code` is the gateway's machine-readable error code, or `None`.
+Gateway, transport, and response-decoding errors subclass `APIError` (which subclasses `AlloraAPIError`). `APIError.code` is the gateway's machine-readable error code, or `None`. Invalid local arguments (API key, network, `topic_id`, `limit`, or `cursor`) raise `ValueError` before any HTTP call. Import gateway error classes (including `InsufficientBalanceError`) from `allora_sdk.api_client` (distinct from `allora_sdk.rpc_client.tx_manager.InsufficientBalanceError`).
 
 | Gateway status | Error |
 |----------------|-------|

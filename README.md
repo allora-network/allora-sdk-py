@@ -347,7 +347,10 @@ needs a minimum account balance.
 
 ### Errors
 
-All errors subclass `APIError` (and `AlloraAPIError`):
+Gateway, transport, and response-decoding errors subclass `APIError` (and
+`AlloraAPIError`). Invalid local arguments (API key, network, `topic_id`,
+`limit`, or `cursor`) raise `ValueError` before any HTTP call. Import gateway
+error classes (including `InsufficientBalanceError`) from `allora_sdk.api_client`:
 
 | Gateway status | Error |
 |----------------|-------|
