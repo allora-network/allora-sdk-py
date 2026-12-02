@@ -455,3 +455,12 @@ async def test_quota_429_status_parses_variable_fractional_rfc3339nano() -> None
     assert outcome == FaucetOutcome.QUOTA_EXHAUSTED
     expected = datetime(2030, 1, 2, 3, 4, 5, 123450, tzinfo=timezone.utc).timestamp()
     assert worker._faucet_not_before == expected
+
+
+@pytest.mark.asyncio
+async def test_408_is_classified_as_unavailable_and_cools_down() -> None:
+    worker = _worker()
+    outcome, _, _ = await _run(worker, post=_http(408, {"error": "request timeout"}))
+    assert outcome == FaucetOutcome.UNAVAILABLE
+    assert worker._faucet_not_before > time.time()
+    assert not worker._faucet_disabled

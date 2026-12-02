@@ -182,7 +182,7 @@ def _classify(resp: requests.Response) -> FaucetResponse:
             next_available_at=_details_next_available_at(body),
             retry_after_secs=_retry_after_secs(resp),
         )
-    if status >= 500:
+    if status == 408 or status >= 500:
         return FaucetResponse(FaucetOutcome.UNAVAILABLE, status, message)
     return FaucetResponse(FaucetOutcome.REJECTED, status, message)
 
