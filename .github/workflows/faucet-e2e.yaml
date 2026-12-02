@@ -1,0 +1,61 @@
+name: Faucet e2e
+
+# Funds a freshly generated testnet wallet through the worker's Forge faucet
+# step and checks the balance rises on chain. Each run spends one testnet
+# payout, so it runs nightly and on demand only, never on PRs or pushes.
+#
+# Secrets:
+#   ALLORA_API_KEY  forge_sk_ Developer Portal key. Keys are scoped to one Forge
+#                   environment: it must come from the same environment as FORGE_URL.
+#   FORGE_URL       optional Forge base URL (default https://forge.allora.network).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * *"
+
+concurrency:
+  group: faucet-e2e
+  cancel-in-progress: false
+
+jobs:
+  faucet-e2e:
+    name: faucet e2e (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    env:
+      ALLORA_API_KEY: ${{ secrets.ALLORA_API_KEY }}
+      FORGE_URL: ${{ secrets.FORGE_URL }}
+    steps:
+      - name: Require the API key secret
+        if: ${{ env.ALLORA_API_KEY == '' }}
+        run: |
+          echo "::error::The ALLORA_API_KEY secret is not set; the faucet e2e test cannot run."
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install the project
+        run: uv sync --locked --all-extras --dev
+
+      - name: Install Protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate RPC client code
+        run: make codegen
+
+      - name: Run faucet e2e test
+        run: uv run pytest tests -m faucet_e2e -v -rs

@@ -7,11 +7,12 @@ across different execution environments (shell, Jupyter, CoLab).
 """
 
 import asyncio
+import os
 import signal
 import sys
+import time
 from textwrap import dedent, indent
 import traceback
-import requests
 import logging
 from typing import Any, Generic, Optional, AsyncIterator, TypeVar
 
@@ -30,7 +31,7 @@ from allora_sdk.rpc_client.protos.emissions.v9 import InputValueBundle
 from allora_sdk.rpc_client.client import AlloraRPCClient, resolve_tx_settings_from_env
 from allora_sdk.rpc_client.client_websocket_events import EventAttributeCondition
 from allora_sdk.rpc_client.compat import epoch_nonce
-from allora_sdk.rpc_client.config import AlloraNetworkConfig, AlloraWalletConfig
+from allora_sdk.rpc_client.config import TESTNET_CHAIN_ID, AlloraNetworkConfig, AlloraWalletConfig
 from allora_sdk.rpc_client.chain_errors import is_permission_denied_code
 from allora_sdk.rpc_client.tx_manager import FeeTier, TxError, TxExpiredError, TxTimeoutError
 from allora_sdk.utils import Context, TimestampOrderedSet, format_allo_from_uallo
@@ -39,6 +40,14 @@ from allora_sdk.worker.forecaster import Forecaster, TForecasterRunFn, TForecast
 from allora_sdk.worker.inferer import Inferer, SanityCheckConfig, TInfererRunFn, TInfererRunFnResult
 from allora_sdk.worker.reputer import Reputer, ReputerFn
 from allora_sdk.worker.autostake import AutoStakeConfig
+from allora_sdk.worker.faucet import (
+    DEVELOPER_PORTAL_URL,
+    FORGE_API_KEY_PREFIX,
+    FORGE_FAUCET_PAGE_URL,
+    FaucetOutcome,
+    FaucetResponse,
+    ForgeFaucet,
+)
 from allora_sdk.worker.types import (
     AlreadySubmittedError,
     StopQueue,
@@ -77,6 +86,22 @@ DEFAULT_MAX_UNFULFILLED_REPUTER_NONCES = 10
 # await cannot freeze every topic sharing the lock. User predict/loss code for
 # every nonce in the cycle counts against it.
 DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS = 30 * 60
+
+# Testnet auto-funding. A wallet below this balance asks the Forge faucet for a
+# payout. 1e8 uallo (1e-10 ALLO; ALLO has 18 decimals) covers roughly a dozen
+# worker submissions at testnet's default fee settings, so the request goes out
+# while the worker can still submit. A faucet payout (1 ALLO = 1e18 uallo at the
+# time of writing) lifts the wallet far past it, so polling stops as soon as the
+# balance rises rather than waiting for any particular level.
+FAUCET_REQUEST_BELOW_UALLO = 100_000_000
+# The dispenser pays queued requests every ~15 s, and a failed batch is retried
+# after 2 minutes, so a payout can take a few minutes to land.
+FAUCET_POLL_INTERVAL_SECS = 10
+FAUCET_POLL_TIMEOUT_SECS = 240
+# How long to wait before asking again after an outcome that may clear by itself.
+FAUCET_RETRY_AFTER_UNAVAILABLE_SECS = 15 * 60
+FAUCET_RETRY_AFTER_DISABLED_SECS = 60 * 60
+FAUCET_RETRY_AFTER_QUOTA_UNKNOWN_SECS = 60 * 60
 
 
 class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
@@ -120,7 +145,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             run: A function that returns prediction values (str/float/Decimal/int)
             wallet: Wallet configuration (private key, mnemonic, or file)
             network: Allora network configuration (testnet/mainnet/custom)
-            api_key: API key for testnet faucet (if needed)
+            api_key: Developer Portal key (``forge_sk_…``, the same key ``AlloraAPIClient`` uses;
+                get one at https://developer.allora.network). Used only to fund a low-balance
+                testnet wallet from the Forge faucet. Defaults to $ALLORA_API_KEY.
             topic_id: The Allora network topic ID to submit predictions to
             fee_tier: Transaction fee tier (ECO/STANDARD/PRIORITY)
             polling_interval: Interval in seconds to poll for new submission
@@ -213,7 +240,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             reputer_fn: Function that takes an inference value and returns a loss
             wallet: Wallet configuration (private key, mnemonic, or file)
             network: Allora network configuration (testnet/mainnet/custom)
-            api_key: API key for testnet faucet (if needed)
+            api_key: Developer Portal key (``forge_sk_…``, the same key ``AlloraAPIClient`` uses;
+                get one at https://developer.allora.network). Used only to fund a low-balance
+                testnet wallet from the Forge faucet. Defaults to $ALLORA_API_KEY.
             topic_id: The Allora network topic ID to submit reputer payloads to
             fee_tier: Transaction fee tier (ECO/STANDARD/PRIORITY)
             polling_interval: Interval in seconds to poll for new submission
@@ -310,7 +339,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             run: A function that returns a dict mapping `{inferer_address: predicted_value}`
             wallet: Wallet configuration (private key, mnemonic, or file)
             network: Allora network configuration (testnet/mainnet/custom)
-            api_key: API key for testnet faucet (if needed)
+            api_key: Developer Portal key (``forge_sk_…``, the same key ``AlloraAPIClient`` uses;
+                get one at https://developer.allora.network). Used only to fund a low-balance
+                testnet wallet from the Forge faucet. Defaults to $ALLORA_API_KEY.
             topic_id: The Allora network topic ID to submit forecasts to
             fee_tier: Transaction fee tier (ECO/STANDARD/PRIORITY)
             polling_interval: Interval in seconds to poll for new submission
@@ -394,7 +425,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             use_case: The use case instance (e.g. Inferer)
             client: An initialized AlloraRPCClient
             address: Wallet address string
-            api_key: API key for testnet faucet (if needed)
+            api_key: Developer Portal key (``forge_sk_…``, the same key ``AlloraAPIClient`` uses;
+                get one at https://developer.allora.network). Used only to fund a low-balance
+                testnet wallet from the Forge faucet. Defaults to $ALLORA_API_KEY.
             topic_id: The Allora network topic ID to submit predictions to
             fee_tier: Transaction fee tier (ECO/STANDARD/PRIORITY)
             polling_interval: Interval in seconds to poll for new submission
@@ -424,7 +457,12 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         self.use_case = use_case
         self.client = client
         self.address = address
-        self.api_key = api_key
+        self.api_key = (api_key if api_key is not None else os.getenv("ALLORA_API_KEY", "")).strip() or None
+        # Testnet funding state. A wall-clock time because the faucet reports
+        # when the next request is allowed as a timestamp.
+        self._faucet_not_before = 0.0
+        self._faucet_disabled = False
+        self._faucet_task: Optional[asyncio.Task] = None
         self.topic_id = topic_id
         self.fee_tier = fee_tier
         # None means "derive from the topic window once the chain is reachable";
@@ -509,8 +547,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         #
         # Every pass after that is detached. `_ensure_initialized` runs on the
         # submission path -- `_maybe_submit` awaits it on every poll and every
-        # window event -- and these steps can block for minutes: a failing
-        # faucet retries five times, each polling balance for up to a minute.
+        # window event -- and these steps can block for minutes: an accepted
+        # faucet request polls the balance until the payout lands.
         # Awaiting a retry there would push submissions past short windows.
         # Funding is not a precondition for submitting anyway; a fee-granted
         # worker submits unfunded.
@@ -668,74 +706,152 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         return
 
 
-    async def _maybe_faucet_request(self):
+    async def _maybe_faucet_request(self) -> FaucetOutcome:
+        """Fund a low-balance testnet wallet from the Forge faucet.
+
+        Only runs on allora-testnet-1, with a Forge URL configured, when the
+        balance is below FAUCET_REQUEST_BELOW_UALLO. A refused or failed request
+        is logged and the worker carries on; outcomes that may clear by
+        themselves (spent quota, faucet unavailable or disabled, payout still
+        pending) set a cooldown, and a missing or rejected key turns funding off
+        for this process. Never exits the process.
+
+        Raises:
+            RuntimeError: the balance could not be read.
+        """
         if not self._initialized:
             await self._ensure_initialized()
 
-        if self._chain_id != "allora-testnet-1":
-            return
-        if not self.client.network.faucet_url:
-            return
+        if self._chain_id != TESTNET_CHAIN_ID:
+            return FaucetOutcome.SKIPPED
+        forge_url = getattr(self.client.network, "forge_url", None)
+        if not forge_url or self._faucet_disabled:
+            return FaucetOutcome.SKIPPED
+        if time.time() < self._faucet_not_before:
+            return FaucetOutcome.SKIPPED
 
-        MIN_ALLO = 100000000
-        MAX_FAUCET_RETRIES = 5
-        MAX_BALANCE_POLLS_PER_FAUCET_REQUEST = 12
+        balance = await self._query_balance_uallo()
+        if balance >= FAUCET_REQUEST_BELOW_UALLO:
+            return FaucetOutcome.SKIPPED
 
+        if not self.api_key:
+            self._faucet_disabled = True
+            logger.warning(
+                f"    Wallet balance is low ({format_allo_from_uallo(balance)}) and no API key is set, so the worker "
+                f"cannot request testnet ALLO. Pass api_key= or set ALLORA_API_KEY to a forge_sk_ key from "
+                f"{DEVELOPER_PORTAL_URL}, or fund {self.address} manually at {FORGE_FAUCET_PAGE_URL}"
+            )
+            return FaucetOutcome.NO_API_KEY
+        if not self.api_key.startswith(FORGE_API_KEY_PREFIX):
+            self._faucet_disabled = True
+            logger.warning(
+                f"    The API key is not a {FORGE_API_KEY_PREFIX} key, so the Forge faucet will not accept it. "
+                f"Get a key at {DEVELOPER_PORTAL_URL}, or fund {self.address} manually at {FORGE_FAUCET_PAGE_URL}"
+            )
+            return FaucetOutcome.INVALID_API_KEY
+
+        faucet = ForgeFaucet(forge_url, self.api_key)
+        logger.info(f"    Requesting testnet ALLO from the Forge faucet at {faucet.base_url}...")
+        resp = await asyncio.to_thread(faucet.request_funds, self.address)
+        if resp.outcome == FaucetOutcome.PENDING:
+            return await self._await_faucet_payout(faucet, resp, balance)
+        return await self._handle_faucet_refusal(faucet, resp)
+
+
+    async def _query_balance_uallo(self) -> int:
+        """Current uallo balance of the worker wallet."""
         resp = await self.client.bank.query.balance(QueryBalanceRequest(address=self.address, denom="uallo"))
         if resp.balance is None:
             raise RuntimeError(f"could not check balance for {self.address}")
-        balance = int(resp.balance.amount)
+        return int(resp.balance.amount)
 
-        if balance >= MIN_ALLO:
-            return
-        logger.info("    Requesting ALLO from testnet faucet...")
 
-        for faucet_attempt in range(MAX_FAUCET_RETRIES):
+    async def _await_faucet_payout(self, faucet: ForgeFaucet, resp: FaucetResponse, balance_before: int) -> FaucetOutcome:
+        """Poll the balance after an accepted request until the payout lands or FAUCET_POLL_TIMEOUT_SECS passes."""
+        logger.info("    Faucet request accepted; waiting for the payout...")
+        for _ in range(max(1, FAUCET_POLL_TIMEOUT_SECS // FAUCET_POLL_INTERVAL_SECS)):
+            await asyncio.sleep(FAUCET_POLL_INTERVAL_SECS)
             try:
-                faucet_resp = await asyncio.to_thread(
-                    requests.post,
-                    self.client.network.faucet_url + "/api/request",
-                    data={
-                        "chain": "allora-testnet-1",
-                        "address": self.address,
-                    },
-                    headers={
-                        "x-api-key": self.api_key or "None",
-                    },
-                )
-                faucet_resp.raise_for_status()
-                logger.info("    Request sent...")
-
-                for _ in range(MAX_BALANCE_POLLS_PER_FAUCET_REQUEST):
-                    await asyncio.sleep(5)
-                    resp = await self.client.bank.query.balance(QueryBalanceRequest(address=self.address, denom="uallo"))
-                    if resp.balance is None:
-                        logger.error(f"    Could not check balance for {self.address}")
-                        continue
-                    balance = int(resp.balance.amount)
-                    balance_formatted = format_allo_from_uallo(balance)
-                    logger.info(f"    Balance: {balance_formatted}")
-                    if balance >= MIN_ALLO:
-                        return
-                logger.warning("    Faucet request succeeded but balance did not update in time, retrying...")
-            except requests.HTTPError as err:
-                # `response` is None for HTTPErrors raised without one, so a
-                # bare attribute access here would crash the retry loop with an
-                # AttributeError instead of handling the failure.
-                if getattr(err.response, "status_code", None) == 429:
-                    logger.error("    Too many faucet requests. Try sending ALLO to your worker's wallet manually from another wallet, or visit https://faucet.testnet.allora.network")
-                    self.stop()
-                    sys.exit(-1)
-                logger.error(f"    Error requesting funds from wallet: {err}")
+                balance = await self._query_balance_uallo()
             except Exception as err:
-                logger.error(f"    Error requesting funds from wallet: {err}")
+                logger.warning(f"    Could not check balance while waiting for the faucet: {err}")
+                continue
+            if balance > balance_before:
+                logger.info(f"    Faucet payout received. Balance: {format_allo_from_uallo(balance)}")
+                return FaucetOutcome.FUNDED
 
-            await asyncio.sleep(15)
+        # The request is queued and counts against the quota, so asking again
+        # now would only be refused; check back later instead.
+        self._faucet_not_before = time.time() + FAUCET_RETRY_AFTER_UNAVAILABLE_SECS
+        record = await asyncio.to_thread(faucet.find_request, resp.request_id) if resp.request_id else None
+        detail = f" (request status: {record.status}{', ' + record.error if record and record.error else ''})" if record else ""
+        logger.warning(
+            f"    The faucet accepted the request but the payout had not arrived after "
+            f"{FAUCET_POLL_TIMEOUT_SECS}s{detail}. The worker will continue and check again later."
+        )
+        return FaucetOutcome.PENDING
 
-        # Raised, not logged-and-returned: the caller records a step as complete
-        # only when it does not raise, so swallowing this would leave the worker
-        # unfunded for the process lifetime with no further attempt.
-        raise RuntimeError(f"faucet request failed after {MAX_FAUCET_RETRIES} attempts")
+
+    async def _handle_faucet_refusal(self, faucet: ForgeFaucet, resp: FaucetResponse) -> FaucetOutcome:
+        """Log a refused faucet request and decide when, if ever, to ask again."""
+        now = time.time()
+        manual = f"fund {self.address} manually at {FORGE_FAUCET_PAGE_URL}"
+
+        if resp.outcome == FaucetOutcome.INVALID_API_KEY:
+            self._faucet_disabled = True
+            logger.warning(
+                f"    The Forge faucet rejected the API key (HTTP {resp.status_code}: {resp.message}). "
+                f"Check the key at {DEVELOPER_PORTAL_URL} (it must come from the same environment as "
+                f"{faucet.base_url}), or {manual}"
+            )
+        elif resp.outcome == FaucetOutcome.QUOTA_EXHAUSTED:
+            next_at = resp.next_available_at or await asyncio.to_thread(faucet.next_available_at)
+            if next_at is not None:
+                self._faucet_not_before = next_at.timestamp()
+                when = f"next request allowed at {next_at.isoformat()}"
+            elif resp.retry_after_secs is not None:
+                self._faucet_not_before = now + resp.retry_after_secs
+                when = f"retry after {resp.retry_after_secs:.0f}s"
+            else:
+                self._faucet_not_before = now + FAUCET_RETRY_AFTER_QUOTA_UNKNOWN_SECS
+                when = f"retrying in {FAUCET_RETRY_AFTER_QUOTA_UNKNOWN_SECS // 60} min"
+            logger.warning(f"    Faucet allowance used up ({resp.message}); {when}. Meanwhile, {manual}")
+        elif resp.outcome == FaucetOutcome.DISABLED:
+            self._faucet_not_before = now + FAUCET_RETRY_AFTER_DISABLED_SECS
+            logger.warning(
+                f"    The faucet is not enabled at {faucet.base_url} (HTTP 404). Check forge_url / FORGE_URL, "
+                f"or {manual}"
+            )
+        elif resp.outcome == FaucetOutcome.UNAVAILABLE:
+            self._faucet_not_before = now + FAUCET_RETRY_AFTER_UNAVAILABLE_SECS
+            status = f"HTTP {resp.status_code}: " if resp.status_code else ""
+            logger.warning(
+                f"    The faucet is unavailable ({status}{resp.message}); retrying in "
+                f"{FAUCET_RETRY_AFTER_UNAVAILABLE_SECS // 60} min. Meanwhile, {manual}"
+            )
+        else:
+            self._faucet_disabled = True
+            logger.warning(f"    The faucet refused the request (HTTP {resp.status_code}: {resp.message}). {manual}")
+        return resp.outcome
+
+
+    def _spawn_faucet_top_up(self) -> None:
+        """Run the funding check off the submission path, at most one at a time."""
+        if self._shutting_down:
+            return
+        if self._faucet_task is not None and not self._faucet_task.done():
+            return
+        self._faucet_task = asyncio.create_task(self._maybe_faucet_request())
+        self._faucet_task.add_done_callback(self._log_faucet_task_result)
+
+
+    @staticmethod
+    def _log_faucet_task_result(task: "asyncio.Task") -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(f"Faucet check failed: {exc}")
 
 
     def _detect_environment(self) -> str:
@@ -1144,7 +1260,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                     return
 
                 await self._log_balance()
-                await self._maybe_faucet_request()
+                # Detached: an accepted request polls for minutes, and this
+                # runs while holding the submit lock.
+                self._spawn_faucet_top_up()
 
             except Exception as e:
                 logger.error(f"❌ Error submitting for nonce {nonce}: {e}")
@@ -1226,6 +1344,15 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             except (asyncio.CancelledError, Exception):
                 pass
         self._startup_retry_task = None
+
+        task = self._faucet_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._faucet_task = None
 
         for id in self._subscription_ids:
             try:

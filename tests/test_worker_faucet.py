@@ -1,0 +1,370 @@
+"""Testnet auto-funding through the Forge faucet.
+
+These drive the real `_maybe_faucet_request` against a stubbed HTTP layer
+(`requests.post` / `requests.get` inside `allora_sdk.worker.faucet`) and a
+stubbed bank balance query, so the exact request on the wire and the worker's
+reaction to each faucet answer are both checked.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from datetime import datetime, timezone
+from typing import Any, Optional, cast
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+import requests
+
+from allora_sdk.rpc_client.config import DEFAULT_FORGE_URL, AlloraNetworkConfig
+from allora_sdk.worker.faucet import FaucetOutcome, ForgeFaucet
+from allora_sdk.worker.worker import FAUCET_REQUEST_BELOW_UALLO, AlloraWorker
+
+# Synthetic address: bech32 of bytes 1..20, not a real wallet.
+ADDRESS = "allo1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc533ka39"
+FORGE = "https://forge.example"
+KEY = "forge_sk_test_0123456789abcdef"
+REQUESTS_URL = f"{FORGE}/api/v1/faucet/requests"
+STATUS_URL = f"{FORGE}/api/v1/faucet/status"
+FUNDED_UALLO = 10**18
+
+
+def _http(status: int, body: Any = None, headers: Optional[dict[str, str]] = None) -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = status
+    resp._content = json.dumps(body).encode() if body is not None else b""
+    resp.headers.update(headers or {})
+    return resp
+
+
+def _balances(*amounts: int) -> AsyncMock:
+    """A bank balance query returning each amount in turn, then the last one forever."""
+    seq = list(amounts)
+
+    async def balance(_req: Any) -> Mock:
+        amount = seq.pop(0) if len(seq) > 1 else seq[0]
+        return Mock(balance=Mock(amount=str(amount)))
+
+    return AsyncMock(side_effect=balance)
+
+
+def _worker(
+    *,
+    api_key: Optional[str] = KEY,
+    balances: tuple[int, ...] = (0,),
+    chain_id: str = "allora-testnet-1",
+    forge_url: Optional[str] = FORGE,
+) -> AlloraWorker:
+    client = Mock()
+    client.network = Mock(forge_url=forge_url)
+    client.bank = Mock()
+    client.bank.query = Mock()
+    client.bank.query.balance = _balances(*balances)
+    worker: AlloraWorker[Any, Any] = AlloraWorker(
+        use_case=Mock(),
+        client=client,
+        address=ADDRESS,
+        api_key=api_key,
+        topic_id=1,
+        show_banner=False,
+    )
+    worker._initialized = True
+    worker._chain_id = chain_id
+    worker.stop = Mock()  # type: ignore[method-assign]
+    return worker
+
+
+def _stub(value: Any) -> dict[str, Any]:
+    """patch() kwargs: raise an exception value, return anything else."""
+    return {"side_effect": value} if isinstance(value, Exception) else {"return_value": value}
+
+
+async def _run(worker: AlloraWorker, post: Any = None, get: Any = None) -> tuple[FaucetOutcome, Mock, Mock]:
+    with (
+        patch("allora_sdk.worker.faucet.requests.post", **_stub(post)) as post_mock,
+        patch("allora_sdk.worker.faucet.requests.get", **_stub(get if get is not None else _http(500))) as get_mock,
+        patch("allora_sdk.worker.worker.asyncio.sleep", new=AsyncMock()),
+    ):
+        outcome = await worker._maybe_faucet_request()
+    return outcome, post_mock, get_mock
+
+
+# ── The request on the wire ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_accepted_request_is_json_with_bearer_key_and_waits_for_payout() -> None:
+    worker = _worker(balances=(0, 0, 0, FUNDED_UALLO))
+
+    outcome, post, _ = await _run(worker, post=_http(202, {"id": "req-1", "status": "pending"}))
+
+    assert outcome == FaucetOutcome.FUNDED
+    post.assert_called_once()
+    assert post.call_args.args == (REQUESTS_URL,)
+    kwargs = post.call_args.kwargs
+    assert kwargs["json"] == {"address": ADDRESS}
+    assert "data" not in kwargs
+    assert kwargs["headers"]["Authorization"] == f"Bearer {KEY}"
+    assert not any(h.lower() == "x-api-key" for h in kwargs["headers"])
+    assert kwargs["timeout"] > 0
+
+
+def test_forge_faucet_builds_paths_from_base_url_with_or_without_slash() -> None:
+    assert ForgeFaucet(FORGE + "/", KEY).requests_url == REQUESTS_URL
+    assert ForgeFaucet(FORGE, KEY).status_url == STATUS_URL
+
+
+@pytest.mark.asyncio
+async def test_payout_of_any_size_ends_polling() -> None:
+    """Polling stops when the balance rises, not when it crosses the request threshold."""
+    worker = _worker(balances=(0, 5))
+    outcome, _, _ = await _run(worker, post=_http(202, {"id": "req-1"}))
+    assert outcome == FaucetOutcome.FUNDED
+
+
+# ── When nothing should be sent ──────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_no_api_key_sends_nothing_and_warns_once(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ALLORA_API_KEY", raising=False)
+    worker = _worker(api_key=None)
+
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        first, post, _ = await _run(worker)
+        second, post2, _ = await _run(worker)
+
+    assert first == FaucetOutcome.NO_API_KEY
+    assert second == FaucetOutcome.SKIPPED
+    post.assert_not_called()
+    post2.assert_not_called()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "https://developer.allora.network" in warnings[0]
+    assert "https://forge.allora.network/faucet" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_api_key_falls_back_to_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALLORA_API_KEY", KEY)
+    worker = _worker(api_key=None, balances=(0, FUNDED_UALLO))
+
+    outcome, post, _ = await _run(worker, post=_http(202, {"id": "req-1"}))
+
+    assert outcome == FaucetOutcome.FUNDED
+    assert post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {KEY}"
+
+
+@pytest.mark.asyncio
+async def test_legacy_key_is_not_sent() -> None:
+    worker = _worker(api_key="UP-legacy")
+    outcome, post, _ = await _run(worker)
+    assert outcome == FaucetOutcome.INVALID_API_KEY
+    post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_funded_wallet_sends_nothing() -> None:
+    worker = _worker(balances=(FAUCET_REQUEST_BELOW_UALLO,))
+    outcome, post, _ = await _run(worker)
+    assert outcome == FaucetOutcome.SKIPPED
+    post.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chain_id,forge_url", [("allora-mainnet-1", FORGE), ("allora-testnet-1", None)])
+async def test_mainnet_or_no_forge_url_sends_nothing(chain_id: str, forge_url: Optional[str]) -> None:
+    worker = _worker(chain_id=chain_id, forge_url=forge_url)
+    outcome, post, _ = await _run(worker)
+    assert outcome == FaucetOutcome.SKIPPED
+    post.assert_not_called()
+    cast(Mock, worker.client.bank.query.balance).assert_not_called()
+
+
+# ── How each refusal is handled ──────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_quota_429_uses_next_available_at_from_body(caplog: pytest.LogCaptureFixture) -> None:
+    next_at = "2030-01-02T03:04:05Z"
+    body = {
+        "error": "you have used your faucet allowance of 1 request(s) per 24h",
+        "details": {"scope": "account", "next_available_at": next_at},
+    }
+    worker = _worker()
+
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        outcome, _, get = await _run(worker, post=_http(429, body))
+        again, post2, _ = await _run(worker)
+
+    assert outcome == FaucetOutcome.QUOTA_EXHAUSTED
+    assert worker._faucet_not_before == datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc).timestamp()
+    get.assert_not_called()
+    assert any("2030-01-02T03:04:05" in r.getMessage() for r in caplog.records)
+    assert again == FaucetOutcome.SKIPPED
+    post2.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_quota_429_without_details_asks_status_for_next_slot() -> None:
+    """Production strips `details`, so the next slot comes from GET /faucet/status."""
+    worker = _worker()
+    status = _http(200, {"next_available_at": "2030-01-02T03:04:05Z", "user_quota": {"limit": 1, "used": 1, "remaining": 0}})
+
+    outcome, _, get = await _run(worker, post=_http(429, {"error": "you have used your faucet allowance"}), get=status)
+
+    assert outcome == FaucetOutcome.QUOTA_EXHAUSTED
+    assert get.call_args.args == (STATUS_URL,)
+    assert get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {KEY}"
+    assert worker._faucet_not_before == datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc).timestamp()
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_429_honours_retry_after() -> None:
+    worker = _worker()
+    before = time.time()
+    outcome, _, _ = await _run(worker, post=_http(429, {"error": "rate limited"}, {"Retry-After": "30"}))
+    assert outcome == FaucetOutcome.QUOTA_EXHAUSTED
+    assert before + 30 <= worker._faucet_not_before <= time.time() + 30
+
+
+@pytest.mark.asyncio
+async def test_401_disables_funding_with_invalid_key_warning(caplog: pytest.LogCaptureFixture) -> None:
+    worker = _worker()
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        outcome, _, _ = await _run(worker, post=_http(401, {"error": "invalid API key"}))
+        again, post2, _ = await _run(worker)
+    assert outcome == FaucetOutcome.INVALID_API_KEY
+    assert any("rejected the API key" in r.getMessage() for r in caplog.records)
+    assert again == FaucetOutcome.SKIPPED
+    post2.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_404_means_faucet_not_enabled_and_cools_down(caplog: pytest.LogCaptureFixture) -> None:
+    worker = _worker()
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        outcome, _, _ = await _run(worker, post=_http(404, {"error": "not found"}))
+    assert outcome == FaucetOutcome.DISABLED
+    assert worker._faucet_not_before > time.time()
+    assert not worker._faucet_disabled
+    assert any("not enabled" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_503_reserve_too_low_warns_and_cools_down(caplog: pytest.LogCaptureFixture) -> None:
+    worker = _worker()
+    body = {"error": "the faucet is out of funds; please try again later or contact the team"}
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        outcome, _, _ = await _run(worker, post=_http(503, body))
+    assert outcome == FaucetOutcome.UNAVAILABLE
+    assert worker._faucet_not_before > time.time()
+    assert any("out of funds" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_network_error_is_unavailable() -> None:
+    worker = _worker()
+    outcome, _, _ = await _run(worker, post=requests.ConnectionError("connection refused"))
+    assert outcome == FaucetOutcome.UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_payout_that_never_lands_is_pending_not_an_error() -> None:
+    worker = _worker(balances=(0,))
+    history = _http(200, [{"id": "req-1", "address": ADDRESS, "status": "pending", "error": "broadcast retrying"}])
+
+    outcome, post, get = await _run(worker, post=_http(202, {"id": "req-1"}), get=history)
+
+    assert outcome == FaucetOutcome.PENDING
+    post.assert_called_once()
+    assert get.call_args.args == (REQUESTS_URL,)
+    assert worker._faucet_not_before > time.time()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "post",
+    [
+        _http(202, {"id": "r"}),
+        _http(400, {"error": "not a valid Allora address"}),
+        _http(401, {"error": "invalid API key"}),
+        _http(404, {"error": "not found"}),
+        _http(429, {"error": "quota"}),
+        _http(500, {"error": "internal server error"}),
+        _http(503, {"error": "out of funds"}),
+        requests.Timeout("timed out"),
+    ],
+)
+async def test_no_outcome_exits_or_stops_the_worker(post: Any) -> None:
+    worker = _worker(balances=(0,))
+    with patch("sys.exit", side_effect=AssertionError("library code called sys.exit")):
+        await _run(worker, post=post)
+    cast(Mock, worker.stop).assert_not_called()
+
+
+# ── Detached top-up on the submission path ───────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_top_up_runs_at_most_once_at_a_time() -> None:
+    worker = _worker(balances=(FAUCET_REQUEST_BELOW_UALLO,))
+    worker._spawn_faucet_top_up()
+    first = worker._faucet_task
+    worker._spawn_faucet_top_up()
+    assert worker._faucet_task is first
+    assert first is not None
+    assert await first == FaucetOutcome.SKIPPED
+
+
+# ── Network config ───────────────────────────────────────────────────────────
+
+
+def test_testnet_defaults_to_forge_and_other_networks_have_no_faucet() -> None:
+    assert AlloraNetworkConfig.testnet().forge_url == DEFAULT_FORGE_URL == "https://forge.allora.network"
+    assert AlloraNetworkConfig.mainnet().forge_url is None
+    assert AlloraNetworkConfig.local().forge_url is None
+
+
+def test_legacy_faucet_url_argument_warns(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        cfg = AlloraNetworkConfig.testnet(faucet_url="https://faucet.example")
+    assert cfg.forge_url == DEFAULT_FORGE_URL
+    assert any("faucet_url is deprecated" in r.getMessage() for r in caplog.records)
+
+
+def _base_env(monkeypatch: pytest.MonkeyPatch, chain_id: str) -> None:
+    for name, value in [
+        ("CHAIN_ID", chain_id),
+        ("RPC_ENDPOINT", "grpc+https://x:443"),
+        ("WEBSOCKET_ENDPOINT", "wss://x/websocket"),
+        ("FEE_DENOM", "uallo"),
+        ("FEE_MIN_GAS_PRICE", "10"),
+    ]:
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("FORGE_URL", raising=False)
+    monkeypatch.delenv("FAUCET_URL", raising=False)
+
+
+def test_from_env_reads_forge_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    _base_env(monkeypatch, "allora-testnet-1")
+    monkeypatch.setenv("FORGE_URL", "https://forge.dev.example/")
+    assert AlloraNetworkConfig.from_env().forge_url == "https://forge.dev.example"
+
+
+@pytest.mark.parametrize("chain_id,expected", [("allora-testnet-1", DEFAULT_FORGE_URL), ("allora-mainnet-1", None)])
+def test_from_env_defaults_forge_url_only_on_testnet(monkeypatch: pytest.MonkeyPatch, chain_id: str, expected: Optional[str]) -> None:
+    _base_env(monkeypatch, chain_id)
+    assert AlloraNetworkConfig.from_env().forge_url == expected
+
+
+def test_from_env_ignores_legacy_faucet_url_with_warning(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    _base_env(monkeypatch, "allora-testnet-1")
+    monkeypatch.setenv("FAUCET_URL", "https://faucet.example")
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        cfg = AlloraNetworkConfig.from_env()
+    assert cfg.forge_url == DEFAULT_FORGE_URL
+    assert cfg.faucet_url is None
+    assert any("FAUCET_URL is ignored" in r.getMessage() for r in caplog.records)

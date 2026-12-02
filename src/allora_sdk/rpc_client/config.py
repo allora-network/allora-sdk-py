@@ -7,6 +7,11 @@ from cosmpy.aerial.wallet import Wallet
 
 logger = logging.getLogger("allora_sdk")
 
+# Forge hosts the testnet faucet (under /api/v1/faucet). The standalone faucet
+# service that `faucet_url` pointed at has been retired.
+DEFAULT_FORGE_URL = "https://forge.allora.network"
+TESTNET_CHAIN_ID = "allora-testnet-1"
+
 
 @dataclass
 class AlloraWalletConfig:
@@ -60,6 +65,10 @@ class AlloraNetworkConfig:
     websocket_url: Optional[str] = None
     fee_denom: str = "uallo"
     fee_minimum_gas_price: float = 10.0
+    # Forge base URL whose /api/v1/faucet routes the worker uses to fund a
+    # low-balance testnet wallet. None disables auto-funding.
+    forge_url: Optional[str] = None
+    # Deprecated and ignored: the standalone faucet it pointed at is retired.
     faucet_url: Optional[str] = None
     use_dynamic_gas_price: bool = True
     dynamic_gas_price_default_multiplier: float = 3.0
@@ -85,6 +94,15 @@ class AlloraNetworkConfig:
     websocket_heartbeat: bool = True
 
     def __post_init__(self):
+        if self.faucet_url:
+            logger.warning(
+                "AlloraNetworkConfig.faucet_url is deprecated and ignored: the standalone faucet "
+                "is retired. Testnet funding now uses the Forge faucet; set forge_url instead "
+                f"(default {DEFAULT_FORGE_URL})."
+            )
+        if self.forge_url:
+            self.forge_url = self.forge_url.strip().rstrip("/") or None
+
         # Same invariants the subscriber enforces — fail fast at config
         # construction rather than when the websocket loop starts.
         if self.event_recv_timeout_secs <= 0:
@@ -107,7 +125,7 @@ class AlloraNetworkConfig:
         chain_id="allora-testnet-1",
         url="grpc+https://allora-grpc.testnet.allora.network:443",
         websocket_url="wss://allora-rpc.testnet.allora.network/websocket",
-        faucet_url="https://faucet.testnet.allora.run",
+        forge_url: Optional[str] = DEFAULT_FORGE_URL,
         fee_denom="uallo",
         fee_minimum_gas_price=10.0,
         use_dynamic_gas_price=True,
@@ -119,11 +137,13 @@ class AlloraNetworkConfig:
         event_recv_timeout_secs=30.0,
         max_event_silence_secs: "float | None" = 60.0,
         websocket_heartbeat=True,
+        faucet_url: Optional[str] = None,
     ) -> 'AlloraNetworkConfig':
         return cls(
             chain_id=chain_id,
             url=url,
             websocket_url=websocket_url,
+            forge_url=forge_url,
             faucet_url=faucet_url,
             fee_denom=fee_denom,
             fee_minimum_gas_price=fee_minimum_gas_price,
@@ -213,11 +233,20 @@ class AlloraNetworkConfig:
 
     @classmethod
     def from_env(cls, env_prefix: str | None = None) -> 'AlloraNetworkConfig':
+        """Build a config from environment variables.
+
+        ``FORGE_URL`` sets the Forge base URL used for testnet auto-funding. When
+        it is unset and ``CHAIN_ID`` is ``allora-testnet-1``, it defaults to
+        ``DEFAULT_FORGE_URL``; other chains get no faucet. ``FAUCET_URL`` named the
+        retired standalone faucet and is ignored with a warning.
+        """
+        prefix = env_prefix or ""
+        chain_id = require_env(prefix + "CHAIN_ID")
         return cls(
-            chain_id=require_env((env_prefix or "") + "CHAIN_ID"),
-            url=require_env((env_prefix or "") + "RPC_ENDPOINT"),
-            websocket_url=require_env((env_prefix or "") + "WEBSOCKET_ENDPOINT"),
-            faucet_url=require_env((env_prefix or "") + "FAUCET_URL"),
+            chain_id=chain_id,
+            url=require_env(prefix + "RPC_ENDPOINT"),
+            websocket_url=require_env(prefix + "WEBSOCKET_ENDPOINT"),
+            forge_url=_forge_url_from_env(prefix, chain_id),
             fee_denom=require_env((env_prefix or "") + "FEE_DENOM"),
             fee_minimum_gas_price=_env_float((env_prefix or "") + "FEE_MIN_GAS_PRICE", required=True),
             event_recv_timeout_secs=_env_float((env_prefix or "") + "EVENT_RECV_TIMEOUT_SECS", 30.0),
@@ -233,6 +262,21 @@ class AlloraNetworkConfig:
             fee_denomination=self.fee_denom,
             staking_denomination=self.fee_denom
         )
+
+
+def _forge_url_from_env(prefix: str, chain_id: str) -> Optional[str]:
+    """FORGE_URL if set; the default Forge URL on testnet; otherwise None. Warns about a leftover FAUCET_URL."""
+    legacy = (os.getenv(prefix + "FAUCET_URL") or "").strip()
+    if legacy:
+        logger.warning(
+            f"{prefix}FAUCET_URL is ignored: the standalone faucet is retired. Testnet funding "
+            f"now uses the Forge faucet; set {prefix}FORGE_URL to override the Forge base URL "
+            f"(default {DEFAULT_FORGE_URL})."
+        )
+    forge_url = (os.getenv(prefix + "FORGE_URL") or "").strip()
+    if forge_url:
+        return forge_url
+    return DEFAULT_FORGE_URL if chain_id == TESTNET_CHAIN_ID else None
 
 
 def _env_bool(name: str, default: "bool | None" = None) -> "bool | None":

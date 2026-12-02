@@ -40,6 +40,9 @@ def _worker(fail_times: int = 0):
     w._optional_steps_running = False
     w._optional_steps_attempted = False
     w._startup_retry_task = None
+    w._faucet_task = None
+    w._faucet_not_before = 0.0
+    w._faucet_disabled = False
     w._shutting_down = False
     w._polling_interval_derived = False
     w.topic_id = 1
@@ -457,55 +460,6 @@ def test_faucet_exhaustion_is_not_recorded_as_success():
 
     _run(w._ensure_initialized())
     assert attempts["n"] == 2, "funding was never retried"
-
-
-def test_real_faucet_request_raises_when_retries_are_exhausted(monkeypatch):
-    """Exercise the real _maybe_faucet_request, not a stub.
-
-    The previous test replaced the method with a raising fake, so it only
-    proved the caller handles an exception — it passed even with the real
-    function still swallowing exhaustion. This drives the actual retry loop.
-    """
-    import types as _types
-
-    import requests
-
-    w = _worker()
-    # _worker() stubs this method; put the real one back — the point of this
-    # test is the production retry loop, not the harness.
-    w._maybe_faucet_request = AlloraWorker._maybe_faucet_request.__get__(w)
-    w._initialized = True
-    w._chain_id = "allora-testnet-1"
-    w.address = "allo1test"
-
-    class _Resp:
-        def raise_for_status(self):
-            raise requests.HTTPError("500 Server Error")
-
-    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp())
-    # Never sleep through the retry/poll backoff.
-    async def _no_sleep(_s):
-        return None
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
-
-    # Balance is readable but always below the funding threshold, so the loop
-    # runs to exhaustion rather than returning early as already-funded.
-    w.client = _types.SimpleNamespace(
-        network=_types.SimpleNamespace(faucet_url="https://faucet.example"),
-        bank=_types.SimpleNamespace(
-            query=_types.SimpleNamespace(
-                balance=lambda *a, **k: _balance(0)
-            )
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match="faucet request failed"):
-        _run(w._maybe_faucet_request())
-
-
-async def _balance(amount):
-    import types as _types
-    return _types.SimpleNamespace(balance=_types.SimpleNamespace(amount=str(amount)))
 
 
 def test_a_retrying_startup_step_does_not_block_the_submission_path():
