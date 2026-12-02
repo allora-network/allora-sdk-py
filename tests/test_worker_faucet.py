@@ -637,3 +637,72 @@ async def test_concurrent_startup_retry_and_top_up_send_only_one_post() -> None:
     assert post_calls == 1
     assert "faucet" in worker._optional_steps_completed
     assert worker._optional_steps_done is True
+
+
+@pytest.mark.asyncio
+async def test_cleanup_cancels_in_flight_faucet_task_and_drains_worker_thread() -> None:
+    import threading
+    import types as _types
+
+    worker = _worker(balances=(0, FUNDED_UALLO))
+    worker._subscription_ids = []
+    worker.client.events = _types.SimpleNamespace(unsubscribe=lambda _i: asyncio.sleep(0))
+
+    loop = asyncio.get_running_loop()
+    post_started = asyncio.Event()
+    release_post = threading.Event()
+    post_finished = False
+
+    def blocking_post(*_args: Any, **_kwargs: Any) -> requests.Response:
+        nonlocal post_finished
+        loop.call_soon_threadsafe(post_started.set)
+        release_post.wait(timeout=2.0)
+        post_finished = True
+        return _http(202, {"id": "req-1"})
+
+    with patch("allora_sdk.worker.faucet.requests.post", side_effect=blocking_post):
+        worker._spawn_faucet_top_up()
+        await asyncio.wait_for(post_started.wait(), timeout=2.0)
+
+        ctx = _types.SimpleNamespace(cleanup=lambda: asyncio.sleep(0))
+        cleanup_task = asyncio.create_task(worker._cleanup(ctx))
+        await asyncio.sleep(0.05)
+
+        assert worker._shutting_down is True
+        assert not cleanup_task.done(), "cleanup returned before draining in-flight faucet HTTP thread"
+
+        release_post.set()
+        await asyncio.wait_for(cleanup_task, timeout=2.0)
+
+    assert post_finished is True
+    assert worker._faucet_task is None
+    assert worker._faucet_io_futures == set()
+    # Balance was queried once before POST, never polled afterwards.
+    assert cast(Mock, worker.client.bank.query.balance).call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_faucet_top_up_is_not_spawned_during_shutdown() -> None:
+    import types as _types
+
+    worker = _worker(balances=(0,))
+    worker._subscription_ids = []
+    spawned_during_cleanup = []
+
+    async def ctx_cleanup() -> None:
+        before = worker._faucet_task
+        worker._spawn_faucet_top_up()
+        if worker._faucet_task is not before:
+            spawned_during_cleanup.append(worker._faucet_task)
+
+    worker.client.events = _types.SimpleNamespace(unsubscribe=lambda _i: asyncio.sleep(0))
+
+    worker._shutting_down = True
+    worker._spawn_faucet_top_up()
+    assert worker._faucet_task is None
+
+    worker._shutting_down = False
+    ctx = _types.SimpleNamespace(cleanup=ctx_cleanup)
+    await asyncio.wait_for(worker._cleanup(ctx), timeout=2.0)
+    assert not spawned_during_cleanup
+    assert worker._faucet_task is None

@@ -7,6 +7,7 @@ across different execution environments (shell, Jupyter, CoLab).
 """
 
 import asyncio
+import contextvars
 import os
 import signal
 import sys
@@ -103,6 +104,7 @@ FAUCET_POLL_TIMEOUT_SECS = 240
 FAUCET_RETRY_AFTER_UNAVAILABLE_SECS = 15 * 60
 FAUCET_RETRY_AFTER_DISABLED_SECS = 60 * 60
 FAUCET_RETRY_AFTER_QUOTA_UNKNOWN_SECS = 60 * 60
+FAUCET_DRAIN_TIMEOUT_SECS = 5.0
 
 
 class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
@@ -465,6 +467,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         self._faucet_disabled = False
         self._faucet_waiting_cooldown = False
         self._faucet_lock = asyncio.Lock()
+        self._faucet_io_futures: set[asyncio.Future[Any]] = set()
         self._faucet_task: Optional[asyncio.Task] = None
         self.topic_id = topic_id
         self.fee_tier = fee_tier
@@ -785,10 +788,41 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             logger.warning(f"    Refusing Forge faucet URL ({err}); fund {self.address} manually.")
             return FaucetOutcome.DISABLED
         logger.info(f"    Requesting testnet ALLO from the Forge faucet at {faucet.base_url}...")
-        resp = await asyncio.to_thread(faucet.request_funds, self.address)
+        resp = await self._run_faucet_io(faucet.request_funds, self.address)
         if resp.outcome == FaucetOutcome.PENDING:
             return await self._await_faucet_payout(faucet, resp, balance)
         return await self._handle_faucet_refusal(faucet, resp)
+
+
+
+
+    def _discard_faucet_io_future(self, fut: "asyncio.Future[Any]") -> None:
+        self._faucet_io_futures.discard(fut)
+        if not fut.cancelled():
+            try:
+                fut.exception()
+            except BaseException:
+                pass
+
+    async def _run_faucet_io(self, fn: Any, *args: Any) -> Any:
+        """Run a blocking ForgeFaucet call in an executor and track its future for shutdown drain."""
+        if self._shutting_down:
+            raise asyncio.CancelledError
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
+
+        def _invoke() -> Any:
+            if self._shutting_down:
+                return None
+            return ctx.run(fn, *args)
+
+        fut = loop.run_in_executor(None, _invoke)
+        self._faucet_io_futures.add(fut)
+        fut.add_done_callback(self._discard_faucet_io_future)
+        result = await asyncio.shield(fut)
+        if self._shutting_down:
+            raise asyncio.CancelledError
+        return result
 
 
     async def _query_balance_uallo(self) -> int:
@@ -816,7 +850,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         # The request is queued and counts against the quota, so asking again
         # now would only be refused; check back later instead.
         self._faucet_not_before = time.time() + FAUCET_RETRY_AFTER_UNAVAILABLE_SECS
-        record = await asyncio.to_thread(faucet.find_request, resp.request_id) if resp.request_id else None
+        record = await self._run_faucet_io(faucet.find_request, resp.request_id) if resp.request_id else None
         detail = f" (request status: {record.status}{', ' + record.error if record and record.error else ''})" if record else ""
         logger.warning(
             f"    The faucet accepted the request but the payout had not arrived after "
@@ -838,7 +872,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 f"{faucet.base_url}), or {manual}"
             )
         elif resp.outcome == FaucetOutcome.QUOTA_EXHAUSTED:
-            next_at = resp.next_available_at or await asyncio.to_thread(faucet.next_available_at)
+            next_at = resp.next_available_at or await self._run_faucet_io(faucet.next_available_at)
             if next_at is not None:
                 self._faucet_not_before = next_at.timestamp()
                 when = f"next request allowed at {next_at.isoformat()}"
@@ -1391,6 +1425,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             except (asyncio.CancelledError, Exception):
                 pass
         self._faucet_task = None
+
+        still_running = [fut for fut in getattr(self, "_faucet_io_futures", ()) if not fut.done()]
+        if still_running:
+            await asyncio.wait(still_running, timeout=FAUCET_DRAIN_TIMEOUT_SECS)
 
         for id in self._subscription_ids:
             try:
