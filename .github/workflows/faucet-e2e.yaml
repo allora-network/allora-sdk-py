@@ -5,9 +5,12 @@ name: Faucet e2e
 # payout, so it runs nightly and on demand only, never on PRs or pushes.
 #
 # Secrets:
-#   ALLORA_API_KEY  forge_sk_ Developer Portal key. Keys are scoped to one Forge
-#                   environment: it must come from the same environment as FORGE_URL.
-#   FORGE_URL       optional Forge base URL (default https://forge.allora.network).
+#   FAUCET_E2E_API_KEY  forge_sk_ Developer Portal key for this test. Keys are scoped
+#                       to one Forge environment: it must come from the same
+#                       environment as FORGE_URL. The faucet allows one request per
+#                       key per 24h, so a key used elsewhere the same day gets 429.
+#   ALLORA_API_KEY      used instead when FAUCET_E2E_API_KEY is not set.
+#   FORGE_URL           optional Forge base URL (default https://forge.allora.network).
 on:
   workflow_dispatch:
   schedule:
@@ -25,13 +28,13 @@ jobs:
     permissions:
       contents: read
     env:
-      ALLORA_API_KEY: ${{ secrets.ALLORA_API_KEY }}
+      ALLORA_API_KEY: ${{ secrets.FAUCET_E2E_API_KEY || secrets.ALLORA_API_KEY }}
       FORGE_URL: ${{ secrets.FORGE_URL }}
     steps:
       - name: Require the API key secret
         if: ${{ env.ALLORA_API_KEY == '' }}
         run: |
-          echo "::error::The ALLORA_API_KEY secret is not set; the faucet e2e test cannot run."
+          echo "::error::Neither FAUCET_E2E_API_KEY nor ALLORA_API_KEY is set; the faucet e2e test cannot run."
           exit 1
 
       - uses: actions/checkout@v5
