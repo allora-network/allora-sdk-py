@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import (
     Dict,
     List,
@@ -24,7 +21,7 @@ from urllib.parse import urlencode, urljoin
 import aiohttp
 from pydantic import BaseModel, ValidationError
 
-from .backoff import Backoff, BackoffFetcher
+from .backoff import Backoff, BackoffFetcher, _header, _parse_retry_after
 from .errors import (
     APIError,
     AlloraAPIError,
@@ -71,59 +68,6 @@ def _require_topic_id(topic_id: object) -> int:
         raise ValueError(f"topic_id must be a non-negative int, got {topic_id!r}")
     return topic_id
 
-
-def _parse_retry_after(
-    value: object,
-    *,
-    allow_http_date: bool = True,
-    now: Optional[datetime] = None,
-) -> Optional[float]:
-    """Parse ``Retry-After`` (delta-seconds or HTTP-date) or JSON ``retry_after``."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        try:
-            seconds = float(value)
-        except (ValueError, OverflowError):
-            return None
-        if not math.isfinite(seconds) or seconds < 0:
-            return None
-        return 0.0 if seconds == 0 else seconds
-    if not isinstance(value, str):
-        return None
-
-    text = value.strip()
-    if not text:
-        return None
-
-    # Reject non-ASCII digits (e.g. "١٠", "²") and underscore separators ("1_000").
-    if text.isascii() and "_" not in text and text[0] not in "+-":
-        try:
-            seconds = float(text)
-        except (ValueError, OverflowError):
-            pass
-        else:
-            if not math.isfinite(seconds) or seconds < 0:
-                return None
-            return 0.0 if seconds == 0 else seconds
-
-    if not allow_http_date:
-        return None
-
-    try:
-        when = parsedate_to_datetime(text)
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    ref = datetime.now(timezone.utc) if now is None else now
-    return max(0.0, (when - ref).total_seconds())
-
-
-def _header(headers: Mapping[str, str], name: str) -> Optional[str]:
-    """Case-insensitive header lookup."""
-    wanted = name.lower()
-    return next((v for k, v in headers.items() if k.lower() == wanted), None)
 
 
 @dataclass

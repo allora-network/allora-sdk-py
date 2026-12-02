@@ -104,48 +104,77 @@ def _is_transient(exc: BaseException) -> bool:
 
 
 def _header(headers: Mapping[str, str], name: str) -> Optional[str]:
+    """Case-insensitive header lookup."""
     wanted = name.lower()
     return next((v for k, v in headers.items() if k.lower() == wanted), None)
 
 
-def _parse_retry_after_header(value: Optional[str], now: datetime) -> float:
-    """Whole seconds or an HTTP date; 0 when absent or unparseable (Go ``parseRetryAfter``)."""
-    text = (value or "").strip()
+def _parse_retry_after(
+    value: object,
+    *,
+    allow_http_date: bool = True,
+    now: Optional[datetime] = None,
+) -> Optional[float]:
+    """Parse ``Retry-After`` (delta-seconds or HTTP-date) or JSON ``retry_after``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            seconds = float(value)
+        except (ValueError, OverflowError):
+            return None
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return 0.0 if seconds == 0 else seconds
+    if not isinstance(value, str):
+        return None
+
+    text = value.strip()
     if not text:
-        return 0.0
-    if text.isdigit():
-        return float(int(text))
+        return None
+
+    # Reject non-ASCII digits (e.g. "١٠", "²") and underscore separators ("1_000").
+    if text.isascii() and "_" not in text and text[0] not in "+-":
+        try:
+            seconds = float(text)
+        except (ValueError, OverflowError):
+            pass
+        else:
+            if not math.isfinite(seconds) or seconds < 0:
+                return None
+            return 0.0 if seconds == 0 else seconds
+
+    if not allow_http_date:
+        return None
+
     try:
         when = parsedate_to_datetime(text)
-    except (TypeError, ValueError):
-        return 0.0
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
-    return max(0.0, (when - now).total_seconds())
+    ref = datetime.now(timezone.utc) if now is None else now
+    return max(0.0, (when - ref).total_seconds())
 
 
-def _body_retry_after(body: Union[bytes, bytearray]) -> float:
-    """The body's ``retry_after`` in seconds; 0 when absent or invalid."""
+def _body_retry_after(body: Union[bytes, bytearray]) -> Optional[float]:
+    """The body's ``retry_after`` in seconds; ``None`` when absent or invalid."""
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return 0.0
+        return None
     if not isinstance(parsed, dict):
-        return 0.0
-    value = parsed.get("retry_after")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0.0
-    if not math.isfinite(value) or value < 0:
-        return 0.0
-    return float(value)
+        return None
+    return _parse_retry_after(parsed.get("retry_after"), allow_http_date=False)
 
 
 def _server_delay(result: HTTPResult, now: datetime) -> float:
     """``Retry-After`` header, else the body's ``retry_after``; 0 when neither is set."""
-    header = _parse_retry_after_header(_header(result.headers, "Retry-After"), now)
-    if header > 0:
+    header = _parse_retry_after(_header(result.headers, "Retry-After"), now=now)
+    if header is not None and header > 0:
         return header
-    return _body_retry_after(result.body)
+    body = _body_retry_after(result.body)
+    return body if body is not None and body > 0 else 0.0
 
 
 class BackoffFetcher:

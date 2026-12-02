@@ -183,7 +183,10 @@ async def test_retry_after_http_date():
         ({"Retry-After": "0"}, {}, 1.0),
         ({}, {"retry_after": -4}, 1.0),
         ({}, {"retry_after": True}, 1.0),
-        ({}, {"retry_after": "12"}, 1.0),
+        ({}, {"retry_after": "12"}, 12.0),
+        ({"Retry-After": "9" * 400}, {}, 1.0),
+        ({"Retry-After": "١٠"}, {}, 1.0),
+        ({"Retry-After": "²"}, {}, 1.0),
     ],
 )
 async def test_retry_after_body_fallback(headers, body, expected):
@@ -191,6 +194,19 @@ async def test_retry_after_body_fallback(headers, body, expected):
     fetcher, sleep = make_fetcher(inner)
     await fetcher.fetch("GET", URL, {})
     assert sleep.delays == [expected]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_huge_json_int_falls_back_to_backoff():
+    raw_body = ('{"error": "slow down", "retry_after": ' + ("9" * 400) + "}").encode()
+    inner = ScriptedFetcher(
+        HTTPResult(status=429, body=raw_body, headers={}),
+        response(200),
+    )
+    fetcher, sleep = make_fetcher(inner)
+    result = await fetcher.fetch("GET", URL, {})
+    assert result.status == 200
+    assert sleep.delays == [1.0]
 
 
 @pytest.mark.asyncio
