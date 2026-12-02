@@ -342,6 +342,49 @@ async def test_other_errors_are_not_retried(error):
 
 
 @pytest.mark.asyncio
+async def test_suppressed_context_prevents_retry_on_fatal_error():
+    class FatalError(Exception):
+        pass
+
+    try:
+        try:
+            raise TimeoutError("transient")
+        except TimeoutError:
+            raise FatalError("permanent") from None
+    except FatalError as exc:
+        fatal = exc
+
+    inner = ScriptedFetcher(fatal, response(200))
+    fetcher, sleep = make_fetcher(inner)
+    with pytest.raises(FatalError):
+        await fetcher.fetch("GET", URL, {})
+    assert inner.calls == 1
+    assert sleep.delays == []
+
+
+@pytest.mark.asyncio
+async def test_implicit_context_without_suppress_is_retried_and_uses_id():
+    class WeirdEqError(Exception):
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("__eq__ must not be called")
+
+    try:
+        try:
+            raise TimeoutError("transient")
+        except TimeoutError:
+            raise WeirdEqError("wrapped")
+    except WeirdEqError as exc:
+        wrapped = exc
+
+    inner = ScriptedFetcher(wrapped, response(200))
+    fetcher, sleep = make_fetcher(inner)
+    result = await fetcher.fetch("GET", URL, {})
+    assert result.status == 200
+    assert inner.calls == 2
+    assert sleep.delays == [1.0]
+
+
+@pytest.mark.asyncio
 async def test_transport_error_on_last_attempt_is_raised():
     error = ConnectionResetError()
     inner = ScriptedFetcher(error)

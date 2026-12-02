@@ -87,12 +87,19 @@ def _is_retryable_status(status: int) -> bool:
 
 
 def _exception_chain(exc: BaseException) -> list[BaseException]:
-    """The exception plus its ``__cause__`` / ``__context__`` ancestors."""
+    """The exception plus its ``__cause__`` / active ``__context__`` ancestors."""
     chain: list[BaseException] = []
+    seen: set[int] = set()
     current: Optional[BaseException] = exc
-    while current is not None and current not in chain:
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
         chain.append(current)
-        current = current.__cause__ or current.__context__
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif not current.__suppress_context__:
+            current = current.__context__
+        else:
+            current = None
     return chain
 
 
