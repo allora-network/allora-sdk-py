@@ -6,7 +6,8 @@ import pytest
 from fastapi import Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 from allora_sdk.api_client import (
     APIError,
@@ -535,7 +536,12 @@ async def test_404_without_gateway_message_preserves_body_in_str():
         ({}, {"retry_after": -1}, None),
         ({}, {"retry_after": True}, None),
         ({}, {"retry_after": None}, None),
+        ({"Retry-After": "0"}, {"retry_after": 30}, 0.0),
+        ({"Retry-After": "Wed, 21 Oct 2020 07:28:00 GMT"}, {"retry_after": 30}, 0.0),
         ({"Retry-After": "soon"}, {"retry_after": 9}, 9.0),
+        ({"Retry-After": "soon"}, {"retry_after": 0}, 0.0),
+        ({"Retry-After": "soon"}, {"retry_after": "2026-01-01T00:00:00Z"}, None),
+        ({}, {"retry_after": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
     ],
 )
 async def test_rate_limit_retry_after_body_fallback(headers, body, expected):
@@ -559,10 +565,14 @@ async def test_rate_limit_retry_after_body_fallback(headers, body, expected):
     ("headers", "expected"),
     [
         ({"Retry-After": "12"}, 12.0),
+        ({"Retry-After": "2.5"}, 2.5),
         ({"retry-after": "0"}, 0.0),
-        ({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
+        ({"Retry-After": "Wed, 21 Oct 2020 07:28:00 GMT"}, 0.0),
         ({"Retry-After": "inf"}, None),
+        ({"Retry-After": "nan"}, None),
         ({"Retry-After": "-3"}, None),
+        ({"Retry-After": "-0"}, None),
+        ({"Retry-After": "9" * 400}, None),
         ({}, None),
     ],
 )
@@ -580,6 +590,89 @@ async def test_rate_limit_retry_after(headers, expected):
     with pytest.raises(RateLimitError) as exc_info:
         await client.get_network_inference(72)
     assert exc_info.value.retry_after == expected
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retry_after_http_date_future():
+    future_hdr = format_datetime(
+        datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True
+    )
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(
+            content={"error": "rate limit exceeded"},
+            status_code=429,
+            headers={"Retry-After": future_hdr},
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after is not None
+    assert 50.0 <= exc_info.value.retry_after <= 65.0
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retry_after_huge_json_int_does_not_overflow():
+    raw_body = '{"error": "rate limit exceeded", "retry_after": ' + ("9" * 400) + "}"
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: PlainTextResponse(
+            content=raw_body,
+            status_code=429,
+            media_type="application/json",
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_value", ["١٠", "²"])
+async def test_rate_limit_retry_after_unicode_digits_ignored(header_value):
+    from allora_sdk.api_client import HTTPResult
+
+    class StaticFetcher:
+        async def fetch(self, method: str, url: str, headers: dict) -> HTTPResult:
+            return HTTPResult(
+                status=429,
+                body=b'{"error": "rate limit exceeded"}',
+                headers={"Retry-After": header_value},
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    client = AlloraAPIClient(
+        "forge_sk_test",
+        base_url="http://gateway.example",
+        network=Network.TESTNET,
+        fetcher=StaticFetcher(),
+    )
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after is None
+
+
+def test_parse_retry_after_edge_cases():
+    from allora_sdk.api_client.client import _parse_retry_after
+
+    now = datetime(2026, 10, 21, 7, 27, 45, tzinfo=timezone.utc)
+    assert _parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT", now=now) == 15.0
+    assert _parse_retry_after("Wed Oct 21 07:28:00 2026", now=now) == 15.0
+    assert _parse_retry_after("Wed, 21 Oct 2026 07:27:00 GMT", now=now) == 0.0
+    assert _parse_retry_after("0", now=now) == 0.0
+    assert _parse_retry_after(0, now=now) == 0.0
+    assert _parse_retry_after(10**400) is None
+    assert _parse_retry_after("1_000") is None
+    assert _parse_retry_after("١٠") is None
+    assert _parse_retry_after("nan") is None
+    assert _parse_retry_after(float("inf")) is None
+    assert _parse_retry_after(True) is None
 
 
 @pytest.mark.asyncio

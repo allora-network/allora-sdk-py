@@ -7,8 +7,8 @@ Gateway HTTP status mapping (shared with the Go and TypeScript SDKs):
   ``code`` is ``topic_not_found``; absent or any other ``code`` (for example
   ``network_not_enabled``, ``invalid_network``, ``network_not_supported``,
   ``invalid_topic_id``) stays ``APIError``
-- 429 → ``RateLimitError`` (``retry_after`` from the ``Retry-After`` header,
-  else from the body's ``retry_after``)
+- 429 → ``RateLimitError`` (``retry_after`` from the ``Retry-After`` header
+  (seconds or HTTP-date), else from the body's ``retry_after``)
 - any other non-2xx (including 401, and a 404 from ``/topics``) → ``APIError``
 
 Every error subclasses ``APIError`` and therefore ``AlloraAPIError``.
@@ -89,9 +89,10 @@ class InsufficientBalanceError(APIError):
 class RateLimitError(APIError):
     """Gateway HTTP 429: too many requests.
 
-    ``retry_after`` is the wait in seconds from the ``Retry-After`` header, or
-    from the body's ``retry_after`` when the header is missing. It is ``None``
-    when neither gives a number of seconds.
+    ``retry_after`` is the wait in seconds from the ``Retry-After`` header
+    (delta-seconds or HTTP-date, with past dates clamped to ``0.0``), or
+    from the body's ``retry_after`` when the header is missing or
+    unparseable. It is ``None`` when neither gives a valid non-negative delay.
     """
 
     def __init__(

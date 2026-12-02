@@ -6,6 +6,8 @@ import asyncio
 import json
 import math
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import (
     Dict,
     List,
@@ -69,19 +71,52 @@ def _require_topic_id(topic_id: object) -> int:
     return topic_id
 
 
-def _parse_retry_after(value: object) -> Optional[float]:
-    """Parse delta-seconds (header string or JSON number); other forms yield ``None``."""
+def _parse_retry_after(
+    value: object,
+    *,
+    allow_http_date: bool = True,
+    now: Optional[datetime] = None,
+) -> Optional[float]:
+    """Parse ``Retry-After`` (delta-seconds or HTTP-date) or JSON ``retry_after``."""
     if value is None or isinstance(value, bool):
         return None
-    if not isinstance(value, (str, int, float)):
+    if isinstance(value, (int, float)):
+        try:
+            seconds = float(value)
+        except (ValueError, OverflowError):
+            return None
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return 0.0 if seconds == 0 else seconds
+    if not isinstance(value, str):
         return None
+
+    text = value.strip()
+    if not text:
+        return None
+
+    # Reject non-ASCII digits (e.g. "١٠", "²") and underscore separators ("1_000").
+    if text.isascii() and "_" not in text and text[0] not in "+-":
+        try:
+            seconds = float(text)
+        except (ValueError, OverflowError):
+            pass
+        else:
+            if not math.isfinite(seconds) or seconds < 0:
+                return None
+            return 0.0 if seconds == 0 else seconds
+
+    if not allow_http_date:
+        return None
+
     try:
-        seconds = float(value.strip() if isinstance(value, str) else value)
-    except ValueError:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    if not math.isfinite(seconds) or seconds < 0:
-        return None
-    return seconds
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    ref = datetime.now(timezone.utc) if now is None else now
+    return max(0.0, (when - ref).total_seconds())
 
 
 def _header(headers: Mapping[str, str], name: str) -> Optional[str]:
@@ -143,7 +178,7 @@ def _status_error(
     if result.status == 429:
         retry_after = _parse_retry_after(_header(result.headers, "Retry-After"))
         if retry_after is None:
-            retry_after = _parse_retry_after(err.retry_after)
+            retry_after = _parse_retry_after(err.retry_after, allow_http_date=False)
         return RateLimitError(
             retry_after=retry_after,
             message=err.message,
