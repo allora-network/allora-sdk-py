@@ -1074,9 +1074,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                     self.submitted_nonces.add(nonce)
 
                 elif isinstance(result, TxExpiredError):
-                    # Expected terminal outcome: the window closed before the
-                    # payload landed, and the chain rejects expired txs. The
-                    # nonce is dead, so record it and stop re-processing it.
+                    # No broadcast is still outstanding: the window closed
+                    # before one could land, and the chain rejects expired txs.
+                    # The nonce is dead, so record it and stop re-processing it.
+                    # A broadcast whose inclusion is still unknown arrives as
+                    # TxTimeoutError and stays open.
                     logger.warning(f"⚠️ Submission window closed before the payload landed: topic_id={self.topic_id} nonce={nonce} {str(result)}")
                     self.submitted_nonces.add(nonce)
 
