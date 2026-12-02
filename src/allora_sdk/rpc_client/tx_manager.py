@@ -279,6 +279,7 @@ class TxManager:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -293,6 +294,8 @@ class TxManager:
             not math.isfinite(account_sequence_retry_delay) or account_sequence_retry_delay < 0
         ):
             raise ValueError(f"account_sequence_retry_delay must be a finite value >= 0, got {account_sequence_retry_delay}")
+        if max_retries is not None and max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {max_retries}")
         if gas_adjustment is not None and (not math.isfinite(gas_adjustment) or gas_adjustment <= 0):
             raise ValueError(f"gas_adjustment must be a finite value > 0, got {gas_adjustment}")
         if gas_adjustment is not None and gas_adjustment < 1.0:
@@ -310,6 +313,10 @@ class TxManager:
         self.fee_granter: Optional[Address] = _parse_fee_granter(fee_granter)
         self.max_fees = max_fees
         self.account_sequence_retry_delay = account_sequence_retry_delay
+        # Default retry budget for submit_transaction when the caller omits
+        # max_retries. 2 preserves historical behaviour; deployments can raise
+        # it (e.g. ALLORA_MAX_RETRIES=8) for multi-topic same-wallet ASM noise.
+        self.default_max_retries = 2 if max_retries is None else max_retries
         # The single gas multiplier in the SDK. It sizes the gas estimate, and
         # nothing else multiplies on top of it: the retry ladder in
         # _attempt_submissions is 1.0 + attempt*GAS_RETRY_STEP (non-compounding),
@@ -371,13 +378,17 @@ class TxManager:
         type_url: str,
         msgs: list[Any],
         fee_tier: FeeTier = FeeTier.STANDARD,
-        max_retries: int = 2,
+        max_retries: Optional[int] = None,
         timeout: Optional[timedelta] = None,
         account_seq: Optional[int] = None,
         timeout_height: Optional[int] = None,
     ) -> "PendingTx":
         if self.wallet is None:
             raise Exception('No wallet configured. Initialize client with private key or mnemonic.')
+
+        retries = self.default_max_retries if max_retries is None else max_retries
+        if retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {retries}")
 
         estimated_gas_limit: Optional[int] = None
         if self.simulate_gas_from_start:
@@ -420,7 +431,7 @@ class TxManager:
             type_url=type_url,
             msgs=msgs,
             fee_tier=fee_tier,
-            max_retries=max_retries,
+            max_retries=retries,
             timeout=timeout,
             timeout_height=timeout_height,
         )

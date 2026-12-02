@@ -15,6 +15,7 @@ from .autostake import (
     InvalidAutoStakeConfigError,
 )
 from .inferer import SanityCheckConfig
+from .sequence import SharedAccountSequence
 
 # Backward compatibility alias
 default_squared_error_loss = squared_error_loss
@@ -27,4 +28,5 @@ __all__ = [
     "AutoStakeTargetType",
     "InvalidAutoStakeConfigError",
     "SanityCheckConfig",
+    "SharedAccountSequence",
 ]
