@@ -13,6 +13,7 @@ from typing import (
     Mapping,
     Optional,
     Protocol,
+    Tuple,
     Type,
     TypeVar,
     Union,
@@ -90,28 +91,35 @@ def _header(headers: Mapping[str, str], name: str) -> Optional[str]:
     return next((v for k, v in headers.items() if k.lower() == wanted), None)
 
 
-def _error_message(body: Union[bytes, bytearray]) -> str:
-    """Extract the gateway's ``{"error": "..."}`` message, if any."""
+def _error_fields(body: Union[bytes, bytearray]) -> Tuple[str, str]:
+    """Extract ``(error, code)`` from a gateway error body; missing fields are ``""``."""
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return ""
+        return "", ""
     if not isinstance(parsed, dict):
-        return ""
-    err = parsed.get("error")
-    if err is None:
-        return ""
-    return err if isinstance(err, str) else str(err)
+        return "", ""
+    err, code = parsed.get("error"), parsed.get("code")
+    message = "" if err is None else err if isinstance(err, str) else str(err)
+    return message, code if isinstance(code, str) else ""
 
 
 def _status_error(
     result: HTTPResult, body_text: str, topic_id: Optional[int]
 ) -> APIError:
-    """Map a non-200 gateway response to the shared SDK error type."""
-    message = _error_message(result.body)
+    """Map a non-200 gateway response to the shared SDK error type.
+
+    404 means "topic not found" only on topic-scoped routes (``topic_id`` set)
+    and only when the body's ``code`` is not ``network_not_enabled``.
+    """
+    message, code = _error_fields(result.body)
     if result.status == 402:
         return InsufficientBalanceError(message=message, body=body_text)
-    if result.status == 404:
+    if (
+        result.status == 404
+        and topic_id is not None
+        and code != "network_not_enabled"
+    ):
         return TopicNotFoundError(topic_id, message=message, body=body_text)
     if result.status == 429:
         return RateLimitError(

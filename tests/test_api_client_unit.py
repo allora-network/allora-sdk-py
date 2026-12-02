@@ -399,6 +399,45 @@ async def test_404_carries_topic_id():
 
 
 @pytest.mark.asyncio
+async def test_404_from_topics_list_is_plain_api_error():
+    server = MockServer()
+    server.on(
+        "/testnet/topics",
+        lambda r: JSONResponse(content={"error": "invalid network"}, status_code=404),
+    )
+    client = make_client(server)
+    with pytest.raises(APIError) as exc_info:
+        await client.get_all_topics()
+    assert type(exc_info.value) is APIError
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("network_not_enabled", APIError),
+        ("topic_not_found", TopicNotFoundError),
+        (None, TopicNotFoundError),
+    ],
+)
+async def test_404_code_on_topic_route(code, expected):
+    body = {"error": "nope"} if code is None else {"error": "nope", "code": code}
+    server = MockServer()
+    for path in ("/testnet/inference/72", "/testnet/historical/inference/72"):
+        server.on(path, lambda r: JSONResponse(content=body, status_code=404))
+    client = make_client(server)
+    for call in (
+        client.get_network_inference(72),
+        client.get_historical_inferences(72),
+    ):
+        with pytest.raises(APIError) as exc_info:
+            await call
+        assert type(exc_info.value) is expected
+        assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "expected"),
     [

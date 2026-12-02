@@ -296,7 +296,7 @@ Go/reference constructor: require API key; dual base URLs (gateway + Atlas); def
 
 | Sentinel / kind | When |
 |-----------------|------|
-| Topic not found | id missing from catalog, or gateway HTTP 404 |
+| Topic not found | id missing from catalog, or HTTP 404 on a topic-scoped route whose body `code` is not `network_not_enabled` (a 404 from `/topics` is a plain HTTP error) |
 | Insufficient balance | gateway HTTP 402 |
 | Rate limited | gateway HTTP 429; carries `Retry-After` seconds when present |
 | Dataset not found | ticker search empty |

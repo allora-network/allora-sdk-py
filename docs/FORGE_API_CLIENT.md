@@ -53,9 +53,9 @@ All errors subclass `APIError`, which subclasses `AlloraAPIError`.
 | Gateway status | Error |
 |----------------|-------|
 | 402 | `InsufficientBalanceError` |
-| 404 | `TopicNotFoundError` (`topic_id` set when the call was for one topic) |
+| 404 from `get_network_inference` / `get_historical_inferences` | `TopicNotFoundError` (with `topic_id`), unless the body's `code` is `network_not_enabled` |
 | 429 | `RateLimitError` (`retry_after` seconds from `Retry-After`, or `None`) |
-| other non-2xx, including 401 | `APIError` (`status_code`, `message`, `body`) |
+| other non-2xx, including 401 and a 404 from `/topics` (disabled or invalid network) | `APIError` (`status_code`, `message`, `body`) |
 
 Transport failures and unusable 200 bodies raise `APIError` too.
 `get_topic` also raises `TopicNotFoundError` when the id is not in the catalog.

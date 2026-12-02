@@ -352,9 +352,9 @@ All errors subclass `APIError` (and `AlloraAPIError`):
 | Gateway status | Error |
 |----------------|-------|
 | 402 | `InsufficientBalanceError` |
-| 404 | `TopicNotFoundError` |
+| 404 on a topic route | `TopicNotFoundError` (`APIError` if `code` is `network_not_enabled`) |
 | 429 | `RateLimitError` (`retry_after` seconds, or `None`) |
-| other, including 401 | `APIError` |
+| other, including 401 and 404 from `/topics` | `APIError` |
 
 ### Breaking changes (wire shapes) — unreleased
 
@@ -370,7 +370,7 @@ All errors subclass `APIError` (and `AlloraAPIError`):
   (`signature`, `evm_chain_id`, `consumer_address`, `vector_signature`,
   `vector_signature_public`, `signature_extra_data`)
 - Added `get_historical_inferences`, `InsufficientBalanceError` (402) and
-  `RateLimitError` (429); HTTP 404 now raises `TopicNotFoundError`
+  `RateLimitError` (429); HTTP 404 on a topic route now raises `TopicNotFoundError`
 
 ### Breaking changes (Upshot → Forge) — v1.5.0
 

@@ -3,9 +3,10 @@
 Gateway HTTP status mapping (shared with the Go and TypeScript SDKs):
 
 - 402 → ``InsufficientBalanceError``
-- 404 → ``TopicNotFoundError``
+- 404 on a topic-scoped route → ``TopicNotFoundError``, unless the body's
+  ``code`` is ``network_not_enabled``
 - 429 → ``RateLimitError`` (``retry_after`` from the ``Retry-After`` header)
-- any other non-2xx (including 401) → ``APIError``
+- any other non-2xx (including 401, and a 404 from ``/topics``) → ``APIError``
 
 Every error subclasses ``APIError`` and therefore ``AlloraAPIError``.
 """
@@ -43,14 +44,14 @@ class APIError(AlloraAPIError):
 class TopicNotFoundError(APIError):
     """The topic does not exist.
 
-    Raised by ``get_topic`` when the id is missing from the catalog, and for any
-    gateway HTTP 404. ``topic_id`` is the id the request asked for, or ``None``
-    when the request was not scoped to a topic.
+    Raised by ``get_topic`` when the id is missing from the catalog, and for a
+    gateway HTTP 404 on a topic-scoped route. ``topic_id`` is the id the
+    request asked for.
     """
 
     def __init__(
         self,
-        topic_id: Optional[int],
+        topic_id: int,
         message: str = "",
         body: str = "",
     ) -> None:
