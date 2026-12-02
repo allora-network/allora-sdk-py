@@ -573,6 +573,37 @@ def test_forge_url_rejects_non_https_non_loopback(bad_url: str, monkeypatch: pyt
 
 
 @pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://forge.example?tenant=x",
+        "https://forge.example/?tenant=x",
+        "https://forge.example?",
+        "https://forge.example#frag",
+        "https://forge.example#",
+        "https://forge.example;p=1",
+        "https://forge.example/;p=1",
+        "https://forge.example/sub;p=1",
+        "https://user:pass@forge.example",
+        "https://user@forge.example",
+        "https://@forge.example",
+    ],
+)
+def test_forge_url_rejects_query_fragment_params_and_userinfo(
+    bad_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError, match="userinfo|query, params, or fragment"):
+        AlloraNetworkConfig.testnet(forge_url=bad_url)
+
+    with pytest.raises(ValueError, match="userinfo|query, params, or fragment"):
+        ForgeFaucet(bad_url, KEY)
+
+    _base_env(monkeypatch, "allora-testnet-1")
+    monkeypatch.setenv("FORGE_URL", bad_url)
+    with pytest.raises(ValueError, match="userinfo|query, params, or fragment"):
+        AlloraNetworkConfig.from_env()
+
+
+@pytest.mark.parametrize(
     "ok_url",
     [
         "https://forge.example",

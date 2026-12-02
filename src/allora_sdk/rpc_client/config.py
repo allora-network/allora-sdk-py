@@ -271,13 +271,17 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def validate_forge_url(url: str) -> str:
-    """Normalize ``url`` and require HTTPS except for loopback hosts."""
+    """Normalize ``url`` and require HTTPS (or loopback HTTP) without query, params, fragment, or userinfo."""
     cleaned = url.strip().rstrip("/")
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValueError("forge_url must be a valid URL with a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("forge_url must not contain userinfo (username or password)")
+    if parsed.params or parsed.query or parsed.fragment or any(ch in cleaned for ch in ("?", "#", ";")):
+        raise ValueError("forge_url must not contain query, params, or fragment components")
     if scheme == "https":
         return cleaned
     if scheme == "http" and host in _LOOPBACK_HOSTS:
