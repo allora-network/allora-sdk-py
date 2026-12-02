@@ -13,7 +13,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 import requests
@@ -368,3 +368,44 @@ def test_from_env_ignores_legacy_faucet_url_with_warning(monkeypatch: pytest.Mon
     assert cfg.forge_url == DEFAULT_FORGE_URL
     assert cfg.faucet_url is None
     assert any("FAUCET_URL is ignored" in r.getMessage() for r in caplog.records)
+
+
+def test_network_config_preserves_positional_parameters(caplog: pytest.LogCaptureFixture) -> None:
+    cfg = AlloraNetworkConfig(
+        "allora-testnet-1",
+        "grpc+https://x:443",
+        "wss://x/websocket",
+        "uallo",
+        25.0,
+        None,
+        False,
+    )
+    assert cfg.fee_denom == "uallo"
+    assert cfg.fee_minimum_gas_price == 25.0
+    assert cfg.faucet_url is None
+    assert cfg.use_dynamic_gas_price is False
+    assert cfg.forge_url is None
+
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        testnet_cfg = AlloraNetworkConfig.testnet(
+            "allora-testnet-1",
+            "grpc+https://x:443",
+            "wss://x/websocket",
+            "https://faucet.testnet.allora.run",
+            "uallo",
+            15.0,
+        )
+    assert testnet_cfg.faucet_url == "https://faucet.testnet.allora.run"
+    assert testnet_cfg.forge_url == DEFAULT_FORGE_URL
+    assert testnet_cfg.fee_denom == "uallo"
+    assert testnet_cfg.fee_minimum_gas_price == 15.0
+    assert any("faucet_url is deprecated" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_mock_network_without_explicit_forge_url_sends_nothing() -> None:
+    worker = _worker()
+    worker.client.network = MagicMock(faucet_url=None)
+    outcome, post, _ = await _run(worker)
+    assert outcome == FaucetOutcome.SKIPPED
+    post.assert_not_called()

@@ -725,7 +725,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if self._chain_id != TESTNET_CHAIN_ID:
             return FaucetOutcome.SKIPPED
         forge_url = getattr(self.client.network, "forge_url", None)
-        if not forge_url or self._faucet_disabled:
+        if not isinstance(forge_url, str) or not forge_url.strip() or self._faucet_disabled:
             return FaucetOutcome.SKIPPED
         if time.time() < self._faucet_not_before:
             return FaucetOutcome.SKIPPED

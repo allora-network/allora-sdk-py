@@ -65,9 +65,6 @@ class AlloraNetworkConfig:
     websocket_url: Optional[str] = None
     fee_denom: str = "uallo"
     fee_minimum_gas_price: float = 10.0
-    # Forge base URL whose /api/v1/faucet routes the worker uses to fund a
-    # low-balance testnet wallet. None disables auto-funding.
-    forge_url: Optional[str] = None
     # Deprecated and ignored: the standalone faucet it pointed at is retired.
     faucet_url: Optional[str] = None
     use_dynamic_gas_price: bool = True
@@ -92,6 +89,9 @@ class AlloraNetworkConfig:
     # quiet subscription from a deaf connection -- so it reconnects a healthy
     # socket, and an event arriving mid-reconnect is lost.
     websocket_heartbeat: bool = True
+    # Forge base URL whose /api/v1/faucet routes the worker uses to fund a
+    # low-balance testnet wallet. None disables auto-funding.
+    forge_url: Optional[str] = None
 
     def __post_init__(self):
         if self.faucet_url:
@@ -125,7 +125,7 @@ class AlloraNetworkConfig:
         chain_id="allora-testnet-1",
         url="grpc+https://allora-grpc.testnet.allora.network:443",
         websocket_url="wss://allora-rpc.testnet.allora.network/websocket",
-        forge_url: Optional[str] = DEFAULT_FORGE_URL,
+        faucet_url: Optional[str] = None,
         fee_denom="uallo",
         fee_minimum_gas_price=10.0,
         use_dynamic_gas_price=True,
@@ -137,7 +137,7 @@ class AlloraNetworkConfig:
         event_recv_timeout_secs=30.0,
         max_event_silence_secs: "float | None" = 60.0,
         websocket_heartbeat=True,
-        faucet_url: Optional[str] = None,
+        forge_url: Optional[str] = DEFAULT_FORGE_URL,
     ) -> 'AlloraNetworkConfig':
         return cls(
             chain_id=chain_id,

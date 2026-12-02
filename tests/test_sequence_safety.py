@@ -59,7 +59,7 @@ class TestWorkerSubmitLock:
         mock_client.auth.query.account_info = AsyncMock(
             return_value=MagicMock(info=MagicMock(sequence=0))
         )
-        mock_client.network = MagicMock(faucet_url=None)
+        mock_client.network = MagicMock(faucet_url=None, forge_url=None)
         mock_client.events = MagicMock()
         mock_client.events.subscribe_new_block_events_typed = AsyncMock(return_value="sub-id")
         mock_client.events.unsubscribe = AsyncMock()
@@ -125,7 +125,7 @@ class TestWorkerSubmitLock:
         mock_client.auth = MagicMock()
         mock_client.auth.query = MagicMock()
         mock_client.auth.query.account_info = AsyncMock(return_value=MagicMock(info=MagicMock(sequence=10)))
-        mock_client.network = MagicMock(faucet_url=None)
+        mock_client.network = MagicMock(faucet_url=None, forge_url=None)
         mock_client.events = MagicMock()
         mock_client.events.subscribe_new_block_events_typed = AsyncMock(return_value="sub-id")
         mock_client.events.unsubscribe = AsyncMock()
