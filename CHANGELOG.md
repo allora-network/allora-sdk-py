@@ -24,7 +24,7 @@
 - **Breaking:** Public Forge HTTP types are now native gateway wire shapes (aligned with Go): `Topic` uses `id` / `metadata` (not `topic_id` / `topic_name`); inference is flat `NetworkInference` (removed nested `Inference` / `InferenceData`).
 - **Breaking:** `get_inference_by_topic_id(...)` replaced by `get_network_inference(topic_id, evm_chain_id=None)`. Decode returns the wire model as-is (no emptiness remap / `topic_id` backfill).
 - **Breaking:** Removed `EmptyInferenceError` — empty inference JSON is a valid `NetworkInference` with default fields (matches Go).
-- Added `get_topic(topic_id)` (catalog scan + best-effort `latest_network_inference`); `TopicNotFoundError` when the id is missing.
+- Added `get_topic(topic_id)` (single-call catalog scan, returns plain `Topic`); `TopicNotFoundError` when the id is missing.
 - Documented wire contract in `docs/FORGE_API_RESPONSE_SHAPES.md`.
 - **Breaking:** Removed signed-inference support from the API client. `get_network_inference(topic_id)` no longer takes `evm_chain_id` and never sends that query; `SignatureFormat` is removed; `NetworkInference` no longer has `signature`, `evm_chain_id`, `consumer_address`, `vector_signature`, `vector_signature_public` or `signature_extra_data`. Transaction signing in the RPC client and workers is unchanged.
 - Added `get_historical_inferences(topic_id, *, limit=None, cursor=None)` → `HistoricalInferencesPage` for `GET /{network}/historical/inference/{topic_id}`. Rows are newest first; pass `pagination.next_cursor` as `cursor` for the next page. Needs a minimum account balance.

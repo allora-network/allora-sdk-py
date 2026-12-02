@@ -190,7 +190,8 @@ async def test_get_all_topics():
     assert topics[0].ground_truth_lag == 1
     assert topics[0].loss_method == "mse"
     assert topics[0].worker_submission_window == 10
-    assert topics[0].latest_network_inference is None
+    assert "latest_network_inference" not in Topic.model_fields
+    assert not hasattr(topics[0], "latest_network_inference")
 
 
 @pytest.mark.asyncio
@@ -203,19 +204,21 @@ async def test_get_all_topics_rejects_non_object():
 
 
 @pytest.mark.asyncio
-async def test_get_topic_attaches_inference():
+async def test_get_topic_single_catalog_call():
     server = MockServer()
     server.on("/testnet/topics", lambda r: GATEWAY_TOPICS_RESPONSE)
-    server.on("/testnet/inference/72", lambda r: GATEWAY_INFERENCE_72)
+    server.on(
+        "/testnet/inference/72",
+        lambda r: (_ for _ in ()).throw(AssertionError("unexpected inference call")),
+    )
     client = make_client(server)
 
     topic = await client.get_topic(72)
     assert topic.id == 72
-    assert topic.latest_network_inference is not None
-    assert (
-        topic.latest_network_inference.network_inference_normalized
-        == "0.00006678"
-    )
+    assert topic.metadata == "BTC 5min"
+    assert not hasattr(topic, "latest_network_inference")
+    assert len(server.requests) == 1
+    assert server.requests[0].url.path == "/testnet/topics"
 
 
 @pytest.mark.asyncio
@@ -228,18 +231,28 @@ async def test_get_topic_not_found():
     assert exc_info.value.topic_id == 999
 
 
-@pytest.mark.asyncio
-async def test_get_topic_keeps_catalog_when_inference_fails():
-    server = MockServer()
-    server.on("/testnet/topics", lambda r: GATEWAY_TOPICS_RESPONSE)
-    server.on(
-        "/testnet/inference/72",
-        lambda r: JSONResponse(content={"error": "nope"}, status_code=402),
-    )
-    client = make_client(server)
-    topic = await client.get_topic(72)
-    assert topic.id == 72
-    assert topic.latest_network_inference is None
+def test_network_inference_ignores_legacy_signature_fields():
+    legacy = {
+        **GATEWAY_INFERENCE_72,
+        "signature": "0xdeadbeef",
+        "evm_chain_id": "1",
+        "consumer_address": "0x1234",
+        "vector_signature": "0xabcd",
+        "vector_signature_public": "0xef01",
+        "signature_extra_data": "extra",
+    }
+    inf = NetworkInference.model_validate(legacy)
+    assert inf.topic_id == 72
+    assert inf.network_inference_normalized == "0.00006678"
+    for field in (
+        "signature",
+        "evm_chain_id",
+        "consumer_address",
+        "vector_signature",
+        "vector_signature_public",
+        "signature_extra_data",
+    ):
+        assert not hasattr(inf, field)
 
 
 @pytest.mark.asyncio

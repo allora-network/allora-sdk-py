@@ -128,11 +128,7 @@ class NetworkInference(_WireModel):
 
 
 class Topic(_WireModel):
-    """Forge gateway catalog entry — public type equals wire JSON.
-
-    ``latest_network_inference`` is attached client-side by ``get_topic``
-    (best-effort) and is not part of the gateway topics list payload.
-    """
+    """Forge gateway catalog entry — public type equals wire JSON."""
 
     id: int = 0
     creator: str = ""
@@ -143,7 +139,6 @@ class Topic(_WireModel):
     ground_truth_lag: int = 0
     worker_submission_window: int = 0
     created_at: Optional[datetime] = None
-    latest_network_inference: Optional[NetworkInference] = None
 
     @field_validator("created_at", mode="after")
     @classmethod

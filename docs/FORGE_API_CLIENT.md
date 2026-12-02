@@ -7,7 +7,7 @@ native gateway wire shapes (aligned with Go) — see
 ## Public API
 
 - `get_all_topics()` → `list[Topic]`
-- `get_topic(topic_id)` → `Topic` (catalog scan + best-effort `latest_network_inference`)
+- `get_topic(topic_id)` → `Topic` (catalog lookup)
 - `get_network_inference(topic_id)` → `NetworkInference`
 - `get_historical_inferences(topic_id, *, limit=None, cursor=None)` → `HistoricalInferencesPage`
 
@@ -15,8 +15,7 @@ native gateway wire shapes (aligned with Go) — see
 
 Gateway catalog fields: `id`, `creator`, `metadata`, `loss_method`,
 `epoch_last_ended`, `epoch_length`, `ground_truth_lag`,
-`worker_submission_window`, `created_at`. Optional client-attached
-`latest_network_inference`.
+`worker_submission_window`, `created_at`.
 
 ### `NetworkInference`
 

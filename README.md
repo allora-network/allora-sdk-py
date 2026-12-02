@@ -321,7 +321,7 @@ Async HTTP client for the **Forge API Gateway**. Public types match the gateway
 wire JSON (same contract as the Go SDK):
 
 - `get_all_topics()` → `list[Topic]`
-- `get_topic(topic_id)` → `Topic` (+ best-effort `latest_network_inference`)
+- `get_topic(topic_id)` → `Topic`
 - `get_network_inference(topic_id)` → `NetworkInference`
 - `get_historical_inferences(topic_id, *, limit=None, cursor=None)` →
   `HistoricalInferencesPage` (one page, newest first; pass

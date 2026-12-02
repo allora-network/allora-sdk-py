@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import math
 from dataclasses import dataclass
 from typing import (
@@ -44,7 +43,6 @@ FORGE_API_KEY_PREFIX = "forge_sk_"
 MAX_API_RESPONSE_BYTES = 32 << 20  # 32 MiB
 
 _T = TypeVar("_T", bound=BaseModel)
-logger = logging.getLogger(__name__)
 
 
 class _EmptyBody:
@@ -304,25 +302,16 @@ class AlloraAPIClient:
         return _parse_model(TopicsResponse, data, what="topic catalog").topics
 
     async def get_topic(self, topic_id: int) -> Topic:
-        """Return one catalog topic and best-effort attach latest inference.
+        """Return one catalog topic by id.
 
         The gateway has no single-topic route yet, so this scans the catalog.
-        Inference failures leave ``latest_network_inference`` as ``None``.
         """
         topic_id = _require_topic_id(topic_id)
         topics = await self.get_all_topics()
         match = next((t for t in topics if t.id == topic_id), None)
         if match is None:
             raise TopicNotFoundError(topic_id)
-
-        try:
-            inf = await self.get_network_inference(topic_id)
-        except AlloraAPIError as exc:
-            logger.warning(
-                "latest inference unavailable for topic_id=%s: %s", topic_id, exc
-            )
-            return match
-        return match.model_copy(update={"latest_network_inference": inf})
+        return match
 
     async def get_network_inference(self, topic_id: int) -> NetworkInference:
         """Fetch the latest network inference for a topic.

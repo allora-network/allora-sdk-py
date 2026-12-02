@@ -85,8 +85,6 @@
 | `worker_submission_window` | int64 | |
 | `created_at` | RFC3339 \| null | Optional |
 
-**SDK-only (not on list payload):** `latest_network_inference` — attached by `GetTopic` (best-effort). Catalog metadata must still return if inference fails.
-
 There is **no** single-topic gateway route yet: `GetTopic(id)` scans the catalog list.
 
 ---
@@ -281,7 +279,7 @@ Either aggregate top-level OHLC **or** nested `values`:
 | Capability | Go | Suggested other SDKs |
 |------------|-----|----------------------|
 | List topics | `GetTopics()` → stream of `Topic` | `get_all_topics` / `getAllTopics` → `Topic[]` (one name per SDK) |
-| One topic + best-effort inference | `GetTopic(id)` → `Topic` | `get_topic` |
+| One topic | `GetTopic(id)` → `Topic` | `get_topic` |
 | Full inference | `GetNetworkInference(id)` → `NetworkInference` | `get_network_inference` |
 | Historical inference page | `GetHistoricalInferences(id, limit, cursor)` → page | `get_historical_inferences` / `getHistoricalInferences` |
 | One candle page | `GetCandles(query)` → `CandlePage` | `get_candles` |
