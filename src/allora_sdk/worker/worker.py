@@ -759,7 +759,12 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             )
             return FaucetOutcome.INVALID_API_KEY
 
-        faucet = ForgeFaucet(forge_url, self.api_key)
+        try:
+            faucet = ForgeFaucet(forge_url, self.api_key)
+        except ValueError as err:
+            self._faucet_disabled = True
+            logger.warning(f"    Refusing Forge faucet URL ({err}); fund {self.address} manually.")
+            return FaucetOutcome.DISABLED
         logger.info(f"    Requesting testnet ALLO from the Forge faucet at {faucet.base_url}...")
         resp = await asyncio.to_thread(faucet.request_funds, self.address)
         if resp.outcome == FaucetOutcome.PENDING:

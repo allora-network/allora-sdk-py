@@ -24,6 +24,8 @@ from typing import Any, Optional
 
 import requests
 
+from allora_sdk.rpc_client.config import validate_forge_url
+
 logger = logging.getLogger("allora_sdk")
 
 FORGE_API_KEY_PREFIX = "forge_sk_"
@@ -106,7 +108,7 @@ class ForgeFaucet:
             raise ValueError("api_key is required")
         if not is_valid_api_key_chars(api_key):
             raise ValueError("api_key contains invalid whitespace, control, or non-ASCII characters")
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_forge_url(base_url)
         self._api_key = api_key
         self.timeout_secs = timeout_secs
 

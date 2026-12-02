@@ -545,3 +545,52 @@ def test_request_exception_redacts_api_key_and_bearer_header() -> None:
     assert resp2.outcome == FaucetOutcome.UNAVAILABLE
     assert KEY not in resp2.message
     assert "[REDACTED]" in resp2.message
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://forge.example",
+        "http://forge.example:8080",
+        "http://localhost.evil.com",
+        "ftp://forge.example",
+        "forge.example",
+        "https://",
+    ],
+)
+def test_forge_url_rejects_non_https_non_loopback(bad_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="https://|valid URL"):
+        AlloraNetworkConfig.testnet(forge_url=bad_url)
+
+    with pytest.raises(ValueError, match="https://|valid URL"):
+        ForgeFaucet(bad_url, KEY)
+
+    _base_env(monkeypatch, "allora-testnet-1")
+    monkeypatch.setenv("FORGE_URL", bad_url)
+    with pytest.raises(ValueError, match="https://|valid URL"):
+        AlloraNetworkConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "ok_url",
+    [
+        "https://forge.example",
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+    ],
+)
+def test_forge_url_allows_https_and_loopback_http(ok_url: str) -> None:
+    cfg = AlloraNetworkConfig.testnet(forge_url=ok_url + "/")
+    assert cfg.forge_url == ok_url
+    faucet = ForgeFaucet(ok_url + "/", KEY)
+    assert faucet.base_url == ok_url
+
+
+@pytest.mark.asyncio
+async def test_worker_disables_faucet_on_insecure_mock_forge_url() -> None:
+    worker = _worker(forge_url="http://forge.example")
+    outcome, post, _ = await _run(worker)
+    assert outcome == FaucetOutcome.DISABLED
+    assert worker._faucet_disabled
+    post.assert_not_called()

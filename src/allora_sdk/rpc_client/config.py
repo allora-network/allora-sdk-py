@@ -2,6 +2,7 @@ import logging
 import os
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlparse
 from cosmpy.aerial.config import NetworkConfig
 from cosmpy.aerial.wallet import Wallet
 
@@ -101,7 +102,8 @@ class AlloraNetworkConfig:
                 f"(default {DEFAULT_FORGE_URL})."
             )
         if self.forge_url:
-            self.forge_url = self.forge_url.strip().rstrip("/") or None
+            cleaned = self.forge_url.strip().rstrip("/") or None
+            self.forge_url = validate_forge_url(cleaned) if cleaned else None
 
         # Same invariants the subscriber enforces — fail fast at config
         # construction rather than when the websocket loop starts.
@@ -262,6 +264,27 @@ class AlloraNetworkConfig:
             fee_denomination=self.fee_denom,
             staking_denomination=self.fee_denom
         )
+
+
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def validate_forge_url(url: str) -> str:
+    """Normalize ``url`` and require HTTPS except for loopback hosts."""
+    cleaned = url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("forge_url must be a valid URL with a host")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and host in _LOOPBACK_HOSTS:
+        return cleaned
+    raise ValueError(
+        "forge_url must use https:// (http:// is allowed only for localhost, 127.0.0.1, or ::1)"
+    )
 
 
 def _forge_url_from_env(prefix: str, chain_id: str) -> Optional[str]:
