@@ -2,6 +2,10 @@
 
 # CHANGELOG
 
+## v1.5.0rc2
+
+- A broadcast whose inclusion is still unknown when the submission window closes is `TxTimeoutError` and keeps the original hash. The nonce stays open. `TxExpiredError` is only for a window that closed with no broadcast still able to land.
+
 ## v1.5.0
 
 - Gas: the submission retry ladder is now **non-compounding** — each attempt scales the *original* estimate (`1.0 / 1.15 / 1.30`) instead of multiplying the previous, already-escalated limit. The worker `InsertWorkerPayloadRequest` default is lowered `250000 -> 220000`. Together this removes the `300k -> 390k -> 624k` worker ladder: worst-case reservation −45%, first attempt −12%. Out-of-gas and landed-seed suggestions are applied on the next attempt and retained as floors against lower later ladder values.

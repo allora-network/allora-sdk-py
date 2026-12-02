@@ -160,7 +160,16 @@ class TxNotFoundError(Exception):
     pass
 
 class TxTimeoutError(Exception):
-    pass
+    """Raised when a tx's inclusion was not confirmed.
+
+    ``tx_hash`` is set when a transaction was already broadcast and its
+    outcome is still unknown, including when a later attempt finds the
+    submission window closed. It is absent when nothing was sent.
+    """
+
+    def __init__(self, message: str = "", tx_hash: Optional[str] = None):
+        super().__init__(message)
+        self.tx_hash = tx_hash
 
 
 class TxExpiredError(TxError):
@@ -170,6 +179,9 @@ class TxExpiredError(TxError):
     sequence verification and fee deduction, so it can never land and no retry
     can change that. Subclasses TxError so role-level ``except TxError``
     handling keeps working unchanged.
+
+    An earlier broadcast whose inclusion is still unknown is ``TxTimeoutError``
+    and keeps that hash. This error means no such broadcast is outstanding.
     """
 
 
@@ -775,7 +787,7 @@ class TxManager:
                 # runs before the sequence check, so a same-sequence rebroadcast
                 # surfaces as expiry instead of a sequence mismatch). Confirm
                 # the original, and give the indexer the same grace the
-                # sequence-mismatch path uses, before reporting failure.
+                # sequence-mismatch path uses.
                 if not pending.last_tx_hash:
                     pending._set_exception(err)
                     return
@@ -788,7 +800,19 @@ class TxManager:
                     # The window is closed. Surface the landed error and stop.
                     pending._set_exception(pending.last_landed_error or err)
                     return
-                pending._set_exception(err)
+                # The index still has no verdict. Expiry would drop the hash
+                # and claim nothing was broadcast. Keep the hash and leave the
+                # nonce open: inclusion is unknown, not refused.
+                pending._set_exception(
+                    TxTimeoutError(
+                        (
+                            f"broadcast {pending.last_tx_hash} unconfirmed; "
+                            f"timeout height {pending.timeout_height} closed "
+                            "before inclusion could be resolved"
+                        ),
+                        tx_hash=pending.last_tx_hash,
+                    )
+                )
                 return
 
             except MaxFeesExceededError as err:
