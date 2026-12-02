@@ -8,6 +8,7 @@ reaction to each faucet answer are both checked.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -594,3 +595,45 @@ async def test_worker_disables_faucet_on_insecure_mock_forge_url() -> None:
     assert outcome == FaucetOutcome.DISABLED
     assert worker._faucet_disabled
     post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_startup_retry_and_top_up_send_only_one_post() -> None:
+    import threading
+
+    worker = _worker(balances=(0, 0, FUNDED_UALLO))
+    worker._optional_steps_completed = {"banner", "balance"}
+
+    loop = asyncio.get_running_loop()
+    post_started = asyncio.Event()
+    release_post = threading.Event()
+    post_calls = 0
+
+    def slow_post(*_args: Any, **_kwargs: Any) -> requests.Response:
+        nonlocal post_calls
+        post_calls += 1
+        loop.call_soon_threadsafe(post_started.set)
+        release_post.wait(timeout=2.0)
+        return _http(202, {"id": "req-1"})
+
+    with (
+        patch("allora_sdk.worker.faucet.requests.post", side_effect=slow_post),
+        patch("allora_sdk.worker.worker.asyncio.sleep", new=AsyncMock()),
+    ):
+        # Trigger both paths on the same tick before either task runs.
+        worker._spawn_startup_step_retry(None)
+        worker._spawn_faucet_top_up()
+
+        await asyncio.wait_for(post_started.wait(), timeout=2.0)
+        # Also trigger top-up while the lock is actively held mid-flight.
+        worker._spawn_faucet_top_up()
+        release_post.set()
+
+        assert worker._startup_retry_task is not None
+        await asyncio.wait_for(worker._startup_retry_task, timeout=2.0)
+        if worker._faucet_task is not None:
+            await asyncio.wait_for(worker._faucet_task, timeout=2.0)
+
+    assert post_calls == 1
+    assert "faucet" in worker._optional_steps_completed
+    assert worker._optional_steps_done is True

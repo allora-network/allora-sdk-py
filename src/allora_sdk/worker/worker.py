@@ -464,6 +464,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         self._faucet_not_before = 0.0
         self._faucet_disabled = False
         self._faucet_waiting_cooldown = False
+        self._faucet_lock = asyncio.Lock()
         self._faucet_task: Optional[asyncio.Task] = None
         self.topic_id = topic_id
         self.fee_tier = fee_tier
@@ -614,9 +615,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         finally:
             self._optional_steps_running = False
 
-
-
-
     def _startup_step_completed(self, name: str, result: Any) -> bool:
         """Whether a startup step is finished rather than awaiting a faucet retry/cooldown."""
         if name != "faucet" or result is None:
@@ -738,6 +736,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if not self._initialized:
             await self._ensure_initialized()
 
+        async with self._faucet_lock:
+            return await self._maybe_faucet_request_locked()
+
+    async def _maybe_faucet_request_locked(self) -> FaucetOutcome:
         self._faucet_waiting_cooldown = False
         if self._chain_id != TESTNET_CHAIN_ID:
             return FaucetOutcome.SKIPPED
@@ -874,6 +876,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if self._shutting_down:
             return
         if self._faucet_task is not None and not self._faucet_task.done():
+            return
+        if self._faucet_lock.locked():
             return
         self._faucet_task = asyncio.create_task(self._maybe_faucet_request())
         self._faucet_task.add_done_callback(self._log_faucet_task_result)

@@ -44,6 +44,7 @@ def _worker(fail_times: int = 0):
     w._faucet_not_before = 0.0
     w._faucet_disabled = False
     w._faucet_waiting_cooldown = False
+    w._faucet_lock = asyncio.Lock()
     w._shutting_down = False
     w._polling_interval_derived = False
     w.topic_id = 1
