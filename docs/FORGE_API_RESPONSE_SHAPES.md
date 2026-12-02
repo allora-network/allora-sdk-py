@@ -28,8 +28,8 @@
    {DefaultAPIBaseURL}              {DefaultDataAPIBaseURL}
    /{network}/topics                /datasets/
    /{network}/inference/{id}        /datasets/search/?ticker=
-   /{network}/historical/           /rows/?…
-     inference/{id}
+   /{network}/historical/inference/{id}
+                                    /rows/?…
 ```
 
 | Constant | Default |
