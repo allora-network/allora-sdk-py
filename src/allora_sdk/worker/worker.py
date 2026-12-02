@@ -47,6 +47,7 @@ from allora_sdk.worker.types import (
     WorkerNotWhitelistedError,
     WorkerResult,
 )
+from allora_sdk.worker.sequence import SharedAccountSequence
 from allora_sdk.worker.utils import init_worker_wallet, is_block_not_ready
 
 logger = logging.getLogger("allora_sdk")
@@ -97,6 +98,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         polling_interval: Optional[int] = None,
         max_unfulfilled_nonces: int = DEFAULT_MAX_UNFULFILLED_WORKER_NONCES,
         lock: Optional[asyncio.Lock] = None,
+        shared_sequence: Optional[SharedAccountSequence] = None,
         autostake: AutoStakeConfig | None = None,
         sanity_check: SanityCheckConfig | None = None,
         debug: bool = False,
@@ -104,6 +106,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -150,6 +153,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 fee_granter=fee_granter,
                 max_fees=max_fees,
                 account_sequence_retry_delay=account_sequence_retry_delay,
+                max_retries=max_retries,
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
@@ -175,6 +179,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             submit_hold_timeout_secs=submit_hold_timeout_secs,
             max_unfulfilled_nonces=max_unfulfilled_nonces,
             lock=lock,
+            shared_sequence=shared_sequence,
             debug=debug,
             show_banner=show_banner,
         )
@@ -192,11 +197,13 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         min_stake_uallo: Optional[int] = None,
         max_unfulfilled_nonces: int = DEFAULT_MAX_UNFULFILLED_REPUTER_NONCES,
         lock: Optional[asyncio.Lock] = None,
+        shared_sequence: Optional[SharedAccountSequence] = None,
         debug: bool = False,
         show_banner: bool = True,
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -246,6 +253,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 fee_granter=fee_granter,
                 max_fees=max_fees,
                 account_sequence_retry_delay=account_sequence_retry_delay,
+                max_retries=max_retries,
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
@@ -270,6 +278,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             submit_hold_timeout_secs=submit_hold_timeout_secs,
             max_unfulfilled_nonces=max_unfulfilled_nonces,
             lock=lock,
+            shared_sequence=shared_sequence,
             debug=debug,
             show_banner=show_banner,
         )
@@ -286,12 +295,14 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         polling_interval: Optional[int] = None,
         max_unfulfilled_nonces: int = DEFAULT_MAX_UNFULFILLED_WORKER_NONCES,
         lock: Optional[asyncio.Lock] = None,
+        shared_sequence: Optional[SharedAccountSequence] = None,
         autostake: AutoStakeConfig | None = None,
         debug: bool = False,
         show_banner: bool = True,
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
+        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
@@ -339,6 +350,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 fee_granter=fee_granter,
                 max_fees=max_fees,
                 account_sequence_retry_delay=account_sequence_retry_delay,
+                max_retries=max_retries,
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
@@ -363,6 +375,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             submit_hold_timeout_secs=submit_hold_timeout_secs,
             max_unfulfilled_nonces=max_unfulfilled_nonces,
             lock=lock,
+            shared_sequence=shared_sequence,
             debug=debug,
             show_banner=show_banner,
         )
@@ -379,6 +392,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         polling_interval: Optional[int] = None,
         max_unfulfilled_nonces: int = DEFAULT_MAX_UNFULFILLED_WORKER_NONCES,
         lock: Optional[asyncio.Lock] = None,
+        shared_sequence: Optional[SharedAccountSequence] = None,
         debug: bool = False,
         show_banner: bool = True,
         block_duration_secs: float = DEFAULT_BLOCK_DURATION_SECS,
@@ -400,6 +414,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 [MIN_POLLING_INTERVAL_SECS, DEFAULT_POLLING_INTERVAL_SECS].
             max_unfulfilled_nonces: Maximum number of nonces to process per cycle
             lock: if multiple AlloraWorkers are using the same address, pass the same asyncio.Lock to all of them to avoid account sequence issues
+            shared_sequence: Optional shared next-sequence hint bound onto each worker's TxManager (same object for all same-wallet workers)
             submit_hold_timeout_secs: Cap on one submission cycle while holding the lock, including user predict/loss code
             debug: Enable debug logging
         """
@@ -407,6 +422,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             raise ValueError("no use_case provided")
         if client is None:
             raise ValueError('no client provided')
+        if shared_sequence is not None:
+            tx_manager = getattr(client, "tx_manager", None)
+            if tx_manager is None:
+                raise ValueError("shared_sequence requires a client with a tx_manager")
+            tx_manager.shared_sequence = shared_sequence
 
         self._initialized = False
         self._init_lock = asyncio.Lock()
@@ -1034,6 +1054,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             try:
                 # Each use case resolves its own topic and sizes its payload
                 # timeout from it, so the worker no longer carries the topic.
+                # Account sequence (including any shared hint) is owned by TxManager.
                 result = await self.use_case.submit(nonce, account_seq)
                 if isinstance(result, AlreadySubmittedError):
                     logger.info(f"⚠️ Already submitted for this epoch: topic_id={self.topic_id} nonce={nonce} code={result.code}")
@@ -1120,11 +1141,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 break
 
             # TxManager resolves the account sequence at build time (and
-            # re-resolves it on its retries). Precomputing base_sequence + i
-            # goes stale whenever an earlier submission ends without consuming
-            # a sequence (expired payload, CheckTx rejection), so every later
-            # nonce in the cycle would start with a mismatch. Serial awaits
-            # still guarantee ordering.
+            # re-resolves it on its retries), applying any shared sequence hint
+            # there. Precomputing base_sequence + i here goes stale whenever an
+            # earlier submission ends without consuming a sequence.
             logger.info(f"👉 Found new nonce {nonce} for topic {self.topic_id}, submitting...")
             await submit(nonce, None)
 
