@@ -62,12 +62,15 @@ client = AlloraAPIClient("forge_sk_…", backoff=Backoff.default())
 - Retried: 408, 429, every 5xx, and transient transport errors (connection
   refused or reset, server disconnect, timeouts). Never retried: 401, 402,
   404 and other 4xx.
-- The wait starts at `base_delay`, doubles after each retry, is capped at
-  `max_delay`, and is scaled by a random factor in `[1 - jitter, 1 + jitter]`.
-- A positive `Retry-After` header (seconds or HTTP date), or else the body's
-  `retry_after`, replaces the wait and may exceed `max_delay`.
-- No wait is started that would end more than `timeout` seconds after the
-  call began.
+- The wait starts at `base_delay`, doubles after each retry, is scaled by a
+  random factor in `[max(0, 1 - jitter), 1 + jitter]`, and is then capped at
+  `max_delay`.
+- A valid `Retry-After` header (seconds or HTTP date, including `0` or past
+  dates clamped to `0`), or else the body's `retry_after`, replaces the wait
+  (also scaled by the same jitter factor) and may exceed `max_delay`.
+- `timeout` bounds the whole call (attempts plus retry waits): each attempt
+  receives only the remaining budget, and no wait or retry is started past
+  `timeout`.
 - Cancelling the task stops retrying at once. After the last attempt you get
   the same typed error as without retries.
 

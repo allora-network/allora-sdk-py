@@ -6,13 +6,13 @@ Mirrors ``BackoffTransport`` in the Go SDK (``http_backoff.go``):
 - Retryable statuses are 408, 429 and every 5xx. Transient transport errors
   (connection refused or reset, server disconnect, timeouts) are retried too.
   Everything else, including 401, 402 and 404, is returned at once.
-- The wait starts at ``base_delay``, doubles after each retry and is capped at
-  ``max_delay``. Each wait is scaled by a random factor in
-  ``[1 - jitter, 1 + jitter]`` (never below zero).
+- The wait starts at ``base_delay``, doubles after each retry, is scaled by a
+  random factor in ``[max(0, 1 - jitter), 1 + jitter]``, and is then capped at
+  ``max_delay``.
 - A valid ``Retry-After`` (seconds or HTTP-date, including ``0`` or past
-  dates clamped to ``0``) replaces the exponential wait and is not capped by
-  ``max_delay``. When the header is missing or unparseable, the body's
-  ``retry_after`` (seconds) is used instead.
+  dates clamped to ``0``) replaces the exponential wait (scaled by the same
+  jitter factor) and is not capped by ``max_delay``. When the header is
+  missing or unparseable, the body's ``retry_after`` (seconds) is used instead.
 - A request is tried at most 5 times. After the last try, the last response
   is returned (or the last error raised), so callers get the same typed error
   as without retries.
