@@ -463,6 +463,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         # when the next request is allowed as a timestamp.
         self._faucet_not_before = 0.0
         self._faucet_disabled = False
+        self._faucet_waiting_cooldown = False
         self._faucet_task: Optional[asyncio.Task] = None
         self.topic_id = topic_id
         self.fee_tier = fee_tier
@@ -601,16 +602,30 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 if name in self._optional_steps_completed:
                     continue
                 try:
-                    await step()
+                    result = await step()
                 except Exception as e:
                     logger.warning(f"Optional startup step {name!r} failed, continuing: {e}")
                     continue
-                self._optional_steps_completed.add(name)
+                if self._startup_step_completed(name, result):
+                    self._optional_steps_completed.add(name)
             self._optional_steps_done = all(
                 name in self._optional_steps_completed for name, _ in steps
             )
         finally:
             self._optional_steps_running = False
+
+
+
+
+    def _startup_step_completed(self, name: str, result: Any) -> bool:
+        """Whether a startup step is finished rather than awaiting a faucet retry/cooldown."""
+        if name != "faucet" or result is None:
+            return True
+        if self._faucet_disabled or result == FaucetOutcome.FUNDED:
+            return True
+        if result == FaucetOutcome.SKIPPED:
+            return not self._faucet_waiting_cooldown
+        return False
 
 
     async def _derive_polling_interval(self) -> Optional[Any]:
@@ -723,12 +738,14 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if not self._initialized:
             await self._ensure_initialized()
 
+        self._faucet_waiting_cooldown = False
         if self._chain_id != TESTNET_CHAIN_ID:
             return FaucetOutcome.SKIPPED
         forge_url = getattr(self.client.network, "forge_url", None)
         if not isinstance(forge_url, str) or not forge_url.strip() or self._faucet_disabled:
             return FaucetOutcome.SKIPPED
         if time.time() < self._faucet_not_before:
+            self._faucet_waiting_cooldown = True
             return FaucetOutcome.SKIPPED
 
         balance = await self._query_balance_uallo()

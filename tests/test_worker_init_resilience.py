@@ -43,6 +43,7 @@ def _worker(fail_times: int = 0):
     w._faucet_task = None
     w._faucet_not_before = 0.0
     w._faucet_disabled = False
+    w._faucet_waiting_cooldown = False
     w._shutting_down = False
     w._polling_interval_derived = False
     w.topic_id = 1
@@ -645,3 +646,148 @@ def test_run_clears_the_shutdown_latch_before_initialising():
         "the latch is cleared after initialisation, so the first pass still runs "
         "under it"
     )
+
+
+def test_real_startup_steps_retry_transient_faucet_outcomes() -> None:
+    """Composition test: real _run_startup_steps + real _maybe_faucet_request.
+
+    Transient outcomes (503 UNAVAILABLE) must not mark the faucet startup step
+    complete, must keep it pending through cooldown SKIPPED ticks, and must
+    retry once the cooldown expires until FUNDED marks the step complete.
+    """
+    import json
+    import time as _time
+    from unittest.mock import AsyncMock, Mock, patch
+    import requests as _requests
+
+    client = Mock()
+    client.network = Mock(forge_url="https://forge.example")
+    client.raise_for_chain_id_mismatch = AsyncMock(return_value="allora-testnet-1")
+    client.emissions = Mock()
+    client.emissions.query = Mock()
+    client.emissions.query.get_topic = AsyncMock(
+        return_value=Mock(topic=Mock(worker_submission_window=20, metadata="test"))
+    )
+    balances = [0, 0, 0, 10**18]
+
+    async def query_balance(_req):
+        amount = balances.pop(0) if len(balances) > 1 else balances[0]
+        return Mock(balance=Mock(amount=str(amount)))
+
+    client.bank = Mock()
+    client.bank.query = Mock()
+    client.bank.query.balance = AsyncMock(side_effect=query_balance)
+
+    w = AlloraWorker(
+        use_case=Mock(),
+        client=client,
+        address="allo1test",
+        api_key="forge_sk_test_123",
+        topic_id=1,
+        show_banner=False,
+    )
+
+    def http_resp(status: int, body: dict) -> _requests.Response:
+        resp = _requests.Response()
+        resp.status_code = status
+        resp._content = json.dumps(body).encode()
+        return resp
+
+    responses = [
+        http_resp(503, {"error": "out of funds"}),
+        http_resp(202, {"id": "req-1"}),
+    ]
+
+    async def drive() -> None:
+        with (
+            patch("allora_sdk.worker.faucet.requests.post", side_effect=responses) as post_mock,
+            patch("allora_sdk.worker.worker.asyncio.sleep", new=AsyncMock()),
+        ):
+            # Pass 1: 503 UNAVAILABLE leaves faucet pending, not completed.
+            await w._ensure_initialized()
+            assert "banner" in w._optional_steps_completed
+            assert "balance" in w._optional_steps_completed
+            assert "faucet" not in w._optional_steps_completed
+            assert w._optional_steps_done is False
+            assert post_mock.call_count == 1
+
+            # Pass 2: while on cooldown, _maybe_faucet_request returns SKIPPED
+            # without calling POST, and the step must STILL remain incomplete.
+            await w._ensure_initialized()
+            assert w._startup_retry_task is not None
+            await w._startup_retry_task
+            assert "faucet" not in w._optional_steps_completed
+            assert w._optional_steps_done is False
+            assert post_mock.call_count == 1
+
+            # Pass 3: once cooldown expires, next startup retry posts again and completes.
+            w._faucet_not_before = _time.time() - 1.0
+            await w._ensure_initialized()
+            assert w._startup_retry_task is not None
+            await w._startup_retry_task
+            assert "faucet" in w._optional_steps_completed
+            assert w._optional_steps_done is True
+            assert post_mock.call_count == 2
+
+    asyncio.run(asyncio.wait_for(drive(), timeout=TIMEOUT))
+
+
+@pytest.mark.parametrize(
+    "status,body,api_key,expect_completed",
+    [
+        (404, {"error": "not found"}, "forge_sk_test_123", False),
+        (202, {"id": "req-pending"}, "forge_sk_test_123", False),
+        (401, {"error": "bad key"}, "forge_sk_test_123", True),
+        (None, None, None, True),
+    ],
+)
+def test_real_startup_steps_completion_rules_by_faucet_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int | None,
+    body: dict | None,
+    api_key: str | None,
+    expect_completed: bool,
+) -> None:
+    """Verify non-terminal outcomes stay pending while permanent disables complete."""
+    import json
+    from unittest.mock import AsyncMock, Mock, patch
+    import requests as _requests
+
+    monkeypatch.delenv("ALLORA_API_KEY", raising=False)
+    client = Mock()
+    client.network = Mock(forge_url="https://forge.example")
+    client.raise_for_chain_id_mismatch = AsyncMock(return_value="allora-testnet-1")
+    client.emissions = Mock()
+    client.emissions.query = Mock()
+    client.emissions.query.get_topic = AsyncMock(
+        return_value=Mock(topic=Mock(worker_submission_window=20, metadata="test"))
+    )
+    client.bank = Mock()
+    client.bank.query = Mock()
+    client.bank.query.balance = AsyncMock(return_value=Mock(balance=Mock(amount="0")))
+
+    w = AlloraWorker(
+        use_case=Mock(),
+        client=client,
+        address="allo1test",
+        api_key=api_key,
+        topic_id=1,
+        show_banner=False,
+    )
+
+    resp = _requests.Response()
+    if status is not None:
+        resp.status_code = status
+        resp._content = json.dumps(body).encode()
+
+    async def drive() -> None:
+        with (
+            patch("allora_sdk.worker.faucet.requests.post", return_value=resp),
+            patch("allora_sdk.worker.faucet.requests.get", return_value=_requests.Response()),
+            patch("allora_sdk.worker.worker.asyncio.sleep", new=AsyncMock()),
+        ):
+            await w._ensure_initialized()
+
+    asyncio.run(asyncio.wait_for(drive(), timeout=TIMEOUT))
+    assert ("faucet" in w._optional_steps_completed) is expect_completed
+    assert w._optional_steps_done is expect_completed
