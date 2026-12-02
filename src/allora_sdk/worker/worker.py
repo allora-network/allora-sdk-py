@@ -47,6 +47,7 @@ from allora_sdk.worker.faucet import (
     FaucetOutcome,
     FaucetResponse,
     ForgeFaucet,
+    is_valid_api_key_chars,
 )
 from allora_sdk.worker.types import (
     AlreadySubmittedError,
@@ -747,6 +748,14 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             logger.warning(
                 f"    The API key is not a {FORGE_API_KEY_PREFIX} key, so the Forge faucet will not accept it. "
                 f"Get a key at {DEVELOPER_PORTAL_URL}, or fund {self.address} manually at {FORGE_FAUCET_PAGE_URL}"
+            )
+            return FaucetOutcome.INVALID_API_KEY
+        if not is_valid_api_key_chars(self.api_key):
+            self._faucet_disabled = True
+            logger.warning(
+                f"    The API key contains invalid characters (whitespace or control characters), so the Forge faucet "
+                f"cannot use it. Get a valid key at {DEVELOPER_PORTAL_URL}, or fund {self.address} manually at "
+                f"{FORGE_FAUCET_PAGE_URL}"
             )
             return FaucetOutcome.INVALID_API_KEY
 

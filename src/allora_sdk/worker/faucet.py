@@ -104,6 +104,8 @@ class ForgeFaucet:
             raise ValueError("base_url is required")
         if not api_key:
             raise ValueError("api_key is required")
+        if not is_valid_api_key_chars(api_key):
+            raise ValueError("api_key contains invalid whitespace, control, or non-ASCII characters")
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self.timeout_secs = timeout_secs
@@ -129,7 +131,11 @@ class ForgeFaucet:
                 timeout=self.timeout_secs,
             )
         except requests.RequestException as err:
-            return FaucetResponse(FaucetOutcome.UNAVAILABLE, None, f"could not reach the faucet: {err}")
+            return FaucetResponse(
+                FaucetOutcome.UNAVAILABLE,
+                None,
+                f"could not reach the faucet: {_sanitize_request_error(err, self._api_key)}",
+            )
         return _classify(resp)
 
     def next_available_at(self) -> Optional[datetime]:
@@ -254,3 +260,22 @@ def _parse_time(raw: Any) -> Optional[datetime]:
     except ValueError:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+_BEARER_RE = re.compile(r"(?i)bearer\s+\S+")
+
+
+def is_valid_api_key_chars(api_key: str) -> bool:
+    """Return True when ``api_key`` is non-empty ASCII without whitespace or control characters."""
+    return bool(api_key) and api_key.isascii() and not any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in api_key
+    )
+
+
+def _sanitize_request_error(err: requests.RequestException, api_key: str) -> str:
+    """Strip secrets from requests exceptions (e.g. InvalidHeader echoing Authorization)."""
+    if isinstance(err, requests.exceptions.InvalidHeader):
+        return "invalid request header"
+    msg = str(err)
+    if api_key:
+        msg = msg.replace(api_key, "[REDACTED]")
+    return _BEARER_RE.sub("Bearer [REDACTED]", msg)

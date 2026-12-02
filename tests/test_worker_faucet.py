@@ -492,3 +492,56 @@ async def test_403_and_other_rejected_4xx_cool_down_instead_of_disabling(
     assert expected_msg in warnings[0]
     assert "check the key" not in warnings[0].lower()
     assert "rejected the api key" not in warnings[0].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "forge_sk_secret\nX-Evil: 1",
+        "forge_sk_secret\rX-Evil: 1",
+        "forge_sk_secret\x00tail",
+        "forge_sk_secret with space",
+    ],
+)
+async def test_malformed_api_key_is_rejected_without_leaking_secret(
+    caplog: pytest.LogCaptureFixture, bad_key: str
+) -> None:
+    worker = _worker(api_key=bad_key)
+    with caplog.at_level(logging.WARNING, logger="allora_sdk"):
+        outcome, post, _ = await _run(worker)
+        again, post2, _ = await _run(worker)
+
+    assert outcome == FaucetOutcome.INVALID_API_KEY
+    assert again == FaucetOutcome.SKIPPED
+    assert worker._faucet_disabled
+    post.assert_not_called()
+    post2.assert_not_called()
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "forge_sk_secret" not in logged
+    assert "X-Evil" not in logged
+
+    with pytest.raises(ValueError) as exc_info:
+        ForgeFaucet(FORGE, bad_key)
+    assert "forge_sk_secret" not in str(exc_info.value)
+    assert "X-Evil" not in str(exc_info.value)
+
+
+def test_request_exception_redacts_api_key_and_bearer_header() -> None:
+    faucet = ForgeFaucet(FORGE, KEY)
+    with patch(
+        "allora_sdk.worker.faucet.requests.post",
+        side_effect=requests.exceptions.InvalidHeader(f"Bad header: 'Bearer {KEY}'"),
+    ):
+        resp = faucet.request_funds(ADDRESS)
+    assert resp.outcome == FaucetOutcome.UNAVAILABLE
+    assert KEY not in resp.message
+
+    with patch(
+        "allora_sdk.worker.faucet.requests.post",
+        side_effect=requests.ConnectionError(f"failed with Authorization: Bearer {KEY}"),
+    ):
+        resp2 = faucet.request_funds(ADDRESS)
+    assert resp2.outcome == FaucetOutcome.UNAVAILABLE
+    assert KEY not in resp2.message
+    assert "[REDACTED]" in resp2.message
