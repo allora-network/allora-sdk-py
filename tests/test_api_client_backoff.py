@@ -356,6 +356,149 @@ async def test_wait_past_total_timeout_is_not_started():
 
 
 @pytest.mark.asyncio
+async def test_total_timeout_bounds_attempts_and_waits_with_advancing_clock():
+    now = 0.0
+    sleep_delays: List[float] = []
+
+    class SlowFetcher:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch(
+            self, method: str, url: str, headers: Dict[str, str]
+        ) -> HTTPResult:
+            nonlocal now
+            self.calls += 1
+            now += 1.2
+            return response(503)
+
+        async def aclose(self) -> None:
+            return None
+
+    async def advancing_sleep(delay: float) -> None:
+        nonlocal now
+        sleep_delays.append(delay)
+        now += delay
+
+    inner = SlowFetcher()
+    fetcher = BackoffFetcher(
+        inner,
+        Backoff(base_delay=0.5, max_delay=5.0, jitter=0.0),
+        total_timeout=2.5,
+        sleep=advancing_sleep,
+        clock=lambda: now,
+    )
+    result = await fetcher.fetch("GET", URL, {})
+    assert result.status == 503
+    # Call 1 at t=0 -> 1.2s; sleep 0.5s -> t=1.7s; Call 2 -> t=2.9s >= 2.5s -> stop.
+    assert inner.calls == 2
+    assert sleep_delays == [0.5]
+
+
+@pytest.mark.asyncio
+async def test_total_timeout_cancels_hanging_attempt_without_retry():
+    calls = 0
+
+    class HangingFetcher:
+        async def fetch(
+            self, method: str, url: str, headers: Dict[str, str]
+        ) -> HTTPResult:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(10.0)
+            return response(200)
+
+        async def aclose(self) -> None:
+            return None
+
+    client = AlloraAPIClient(
+        "forge_sk_test",
+        base_url="http://gateway.example",
+        network=Network.TESTNET,
+        timeout=0.04,
+        fetcher=HangingFetcher(),
+        backoff=Backoff(base_delay=0.001, max_delay=0.001, jitter=0.0),
+    )
+    with pytest.raises(APIError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.status_code == 0
+    assert "TimeoutError" in exc_info.value.message
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_total_timeout_second_attempt_bounded_by_remaining_budget():
+    observed_sleeps: List[float] = []
+    calls = 0
+
+    class SlowThenHangFetcher:
+        async def fetch(
+            self, method: str, url: str, headers: Dict[str, str]
+        ) -> HTTPResult:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await asyncio.sleep(0.02)
+                return response(503)
+            await asyncio.sleep(10.0)
+            return response(200)
+
+        async def aclose(self) -> None:
+            return None
+
+    async def real_sleep(delay: float) -> None:
+        observed_sleeps.append(delay)
+        await asyncio.sleep(delay)
+
+    fetcher = BackoffFetcher(
+        SlowThenHangFetcher(),
+        Backoff(base_delay=0.01, max_delay=0.01, jitter=0.0),
+        total_timeout=0.06,
+        sleep=real_sleep,
+    )
+    import time
+
+    started = time.monotonic()
+    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+        await asyncio.wait_for(fetcher.fetch("GET", URL, {}), timeout=0.5)
+    elapsed = time.monotonic() - started
+    assert calls == 2
+    assert observed_sleeps == [0.01]
+    assert elapsed < 0.25
+
+
+@pytest.mark.asyncio
+async def test_post_sleep_deadline_expired_returns_last_result():
+    now = 0.0
+
+    async def oversleep(delay: float) -> None:
+        nonlocal now
+        now = 2.0
+
+    inner = ScriptedFetcher(response(503), response(200))
+    fetcher = BackoffFetcher(
+        inner,
+        Backoff(base_delay=0.5, max_delay=5.0, jitter=0.0),
+        total_timeout=1.0,
+        sleep=oversleep,
+        clock=lambda: now,
+    )
+    result = await fetcher.fetch("GET", URL, {})
+    assert result.status == 503
+    assert inner.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_zero_total_timeout_fails_before_first_attempt():
+    inner = ScriptedFetcher(response(200))
+    fetcher, sleep = make_fetcher(inner, total_timeout=0.0)
+    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+        await fetcher.fetch("GET", URL, {})
+    assert inner.calls == 0
+    assert sleep.delays == []
+
+
+@pytest.mark.asyncio
 async def test_aclose_closes_inner():
     inner = ScriptedFetcher(response(200))
     fetcher, _ = make_fetcher(inner)

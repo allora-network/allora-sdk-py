@@ -234,9 +234,9 @@ class AlloraAPIClient:
 
     Retries are off by default. Pass ``backoff=Backoff.default()`` (or a
     ``Backoff(base_delay, max_delay, jitter)``) to retry transient failures;
-    see ``allora_sdk.api_client.backoff``. ``timeout`` then also caps the
-    retry budget: no wait is started that would end more than ``timeout``
-    seconds after the call began (Go bounds retries by its client timeout).
+    see ``allora_sdk.api_client.backoff``. ``timeout`` then also bounds the
+    whole call (attempts plus retry waits); each attempt receives only the
+    remaining budget (matching Go's client timeout).
     """
 
     def __init__(

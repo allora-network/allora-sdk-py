@@ -184,9 +184,9 @@ class BackoffFetcher:
     custom fetcher gets retries the same way. It can also wrap a fetcher
     directly.
 
-    ``total_timeout`` (seconds) bounds the whole call like Go's
-    ``http.Client.Timeout``: a wait that would end after the budget is not
-    started, and the last response or error is returned instead.
+    ``total_timeout`` (seconds) bounds the whole call (attempts plus waits)
+    like Go's ``http.Client.Timeout``: each attempt receives only the remaining
+    budget, and waits or retries past the budget are not started.
     ``sleep``, ``random`` and ``clock`` are injectable for tests.
     """
 
@@ -226,16 +226,45 @@ class BackoffFetcher:
 
         next_delay = base_delay
         attempt = 0
+        result: Optional[HTTPResult] = None
+        error: Optional[Exception] = None
         while True:
-            result: Optional[HTTPResult] = None
-            error: Optional[Exception] = None
-            try:
-                result = await self.inner.fetch(method, url, headers)
-            except Exception as exc:
-                error = exc
+            remaining: Optional[float] = None
+            if deadline is not None:
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    if result is not None or error is not None:
+                        return self._finish(result, error)
+                    raise TimeoutError("deadline exceeded")
+
+            result = None
+            error = None
+            budget_timed_out = False
+            if deadline is not None:
+                assert remaining is not None
+                attempt_task = asyncio.ensure_future(
+                    self.inner.fetch(method, url, headers)
+                )
+                try:
+                    result = await asyncio.wait_for(attempt_task, timeout=remaining)
+                except (TimeoutError, asyncio.TimeoutError) as exc:
+                    budget_timed_out = attempt_task.cancelled()
+                    error = exc
+                except Exception as exc:
+                    error = exc
+            else:
+                try:
+                    result = await self.inner.fetch(method, url, headers)
+                except Exception as exc:
+                    error = exc
 
             if result is not None and not _is_retryable_status(result.status):
                 return result
+
+            if deadline is not None and (
+                budget_timed_out or self._clock() >= deadline
+            ):
+                return self._finish(result, error)
 
             server_delay: Optional[float] = None
             if error is not None:
@@ -267,6 +296,9 @@ class BackoffFetcher:
                 delay,
             )
             await self._sleep(delay)
+
+            if deadline is not None and self._clock() >= deadline:
+                return self._finish(result, error)
 
             next_delay = min(next_delay * 2, max_delay)
             attempt += 1
