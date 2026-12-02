@@ -9,8 +9,9 @@ Mirrors ``BackoffTransport`` in the Go SDK (``http_backoff.go``):
 - The wait starts at ``base_delay``, doubles after each retry and is capped at
   ``max_delay``. Each wait is scaled by a random factor in
   ``[1 - jitter, 1 + jitter]`` (never below zero).
-- A positive ``Retry-After`` replaces the exponential wait and is not capped
-  by ``max_delay``. When the header is missing or not positive, the body's
+- A valid ``Retry-After`` (seconds or HTTP-date, including ``0`` or past
+  dates clamped to ``0``) replaces the exponential wait and is not capped by
+  ``max_delay``. When the header is missing or unparseable, the body's
   ``retry_after`` (seconds) is used instead.
 - A request is tried at most 5 times. After the last try, the last response
   is returned (or the last error raised), so callers get the same typed error
@@ -168,13 +169,12 @@ def _body_retry_after(body: Union[bytes, bytearray]) -> Optional[float]:
     return _parse_retry_after(parsed.get("retry_after"), allow_http_date=False)
 
 
-def _server_delay(result: HTTPResult, now: datetime) -> float:
-    """``Retry-After`` header, else the body's ``retry_after``; 0 when neither is set."""
+def _server_delay(result: HTTPResult, now: datetime) -> Optional[float]:
+    """``Retry-After`` header, else the body's ``retry_after``; ``None`` when unset/invalid."""
     header = _parse_retry_after(_header(result.headers, "Retry-After"), now=now)
-    if header is not None and header > 0:
+    if header is not None:
         return header
-    body = _body_retry_after(result.body)
-    return body if body is not None and body > 0 else 0.0
+    return _body_retry_after(result.body)
 
 
 class BackoffFetcher:
@@ -237,7 +237,7 @@ class BackoffFetcher:
             if result is not None and not _is_retryable_status(result.status):
                 return result
 
-            server_delay = 0.0
+            server_delay: Optional[float] = None
             if error is not None:
                 should_retry = _is_transient(error)
             else:
@@ -250,11 +250,10 @@ class BackoffFetcher:
             if not should_retry or attempt + 1 >= MAX_ATTEMPTS:
                 return self._finish(result, error)
 
-            honor_server_delay = server_delay > 0
-            delay = server_delay if honor_server_delay else next_delay
+            delay = server_delay if server_delay is not None else next_delay
             if jitter > 0:
                 delay *= max(0.0, 1 + (self._random() * 2 - 1) * jitter)
-            if not honor_server_delay and delay > max_delay:
+            if server_delay is None and delay > max_delay:
                 delay = max_delay
 
             if deadline is not None and self._clock() + delay >= deadline:

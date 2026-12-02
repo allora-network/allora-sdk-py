@@ -178,9 +178,11 @@ async def test_retry_after_http_date():
         ({}, {"retry_after": 12}, 12.0),
         ({}, {"retry_after": 2.5}, 2.5),
         ({"Retry-After": "7"}, {"retry_after": 12}, 7.0),
-        ({"Retry-After": "0"}, {"retry_after": 12}, 12.0),
+        ({"Retry-After": "0"}, {"retry_after": 12}, 0.0),
+        ({"Retry-After": "Wed, 21 Oct 2020 07:28:00 GMT"}, {"retry_after": 12}, 0.0),
         ({"Retry-After": "soon"}, {"retry_after": 12}, 12.0),
-        ({"Retry-After": "0"}, {}, 1.0),
+        ({"Retry-After": "0"}, {}, 0.0),
+        ({}, {"retry_after": 0}, 0.0),
         ({}, {"retry_after": -4}, 1.0),
         ({}, {"retry_after": True}, 1.0),
         ({}, {"retry_after": "12"}, 12.0),
@@ -207,6 +209,16 @@ async def test_retry_after_huge_json_int_falls_back_to_backoff():
     result = await fetcher.fetch("GET", URL, {})
     assert result.status == 200
     assert sleep.delays == [1.0]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_zero_bounded_by_max_attempts():
+    inner = ScriptedFetcher(response(429, headers={"Retry-After": "0"}))
+    fetcher, sleep = make_fetcher(inner)
+    result = await fetcher.fetch("GET", URL, {})
+    assert result.status == 429
+    assert inner.calls == MAX_ATTEMPTS
+    assert sleep.delays == [0.0] * (MAX_ATTEMPTS - 1)
 
 
 @pytest.mark.asyncio
