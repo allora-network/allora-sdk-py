@@ -225,7 +225,7 @@ async def test_retry_after_zero_bounded_by_max_attempts():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [200, 400, 401, 402, 403, 404])
+@pytest.mark.parametrize("status", [200, 400, 401, 402, 403, 404, 600, 700])
 async def test_non_retryable_status_returns_at_once(status):
     inner = ScriptedFetcher(response(status), response(200))
     fetcher, sleep = make_fetcher(inner)
@@ -236,7 +236,7 @@ async def test_non_retryable_status_returns_at_once(status):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504, 599])
 async def test_retryable_statuses(status):
     inner = ScriptedFetcher(response(status), response(200))
     fetcher, _ = make_fetcher(inner)

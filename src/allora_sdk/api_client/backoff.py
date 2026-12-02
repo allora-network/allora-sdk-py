@@ -83,7 +83,7 @@ def _is_idempotent(method: str) -> bool:
 
 def _is_retryable_status(status: int) -> bool:
     """408, 429 and every 5xx (Go ``isRetryableStatus``)."""
-    return status in (408, 429) or status >= 500
+    return status in (408, 429) or 500 <= status < 600
 
 
 def _exception_chain(exc: BaseException) -> list[BaseException]:
