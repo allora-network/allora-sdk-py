@@ -490,6 +490,40 @@ def test_api_error_code_defaults_to_none():
     assert TopicNotFoundError(72).code is None
 
 
+def test_topic_not_found_error_message_and_body_fallback():
+    with_id = TopicNotFoundError(72)
+    assert with_id.message == "topic not found: topic_id=72"
+    assert "topic_id=72" in str(with_id)
+
+    unscoped = TopicNotFoundError(None)
+    assert unscoped.message == "not found"
+    assert "topic_id=None" not in str(unscoped)
+
+    body_only = TopicNotFoundError(72, body='{"code":"topic_not_found"}')
+    assert body_only.message == ""
+    assert "body=" in str(body_only)
+    assert "topic_not_found" in str(body_only)
+
+    unscoped_body_only = TopicNotFoundError(None, body="raw 404")
+    assert unscoped_body_only.message == ""
+    assert str(unscoped_body_only) == "API error: status=404 body=raw 404"
+
+
+@pytest.mark.asyncio
+async def test_404_without_gateway_message_preserves_body_in_str():
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(content={"code": "topic_not_found"}, status_code=404),
+    )
+    client = make_client(server)
+    with pytest.raises(TopicNotFoundError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.message == ""
+    assert "body=" in str(exc_info.value)
+    assert "topic_not_found" in str(exc_info.value)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "body", "expected"),

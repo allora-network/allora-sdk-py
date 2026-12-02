@@ -57,15 +57,21 @@ class TopicNotFoundError(APIError):
 
     def __init__(
         self,
-        topic_id: int,
+        topic_id: Optional[int],
         message: str = "",
         body: str = "",
         code: Optional[str] = None,
     ) -> None:
         self.topic_id = topic_id
+        if not message and not body:
+            message = (
+                f"topic not found: topic_id={topic_id}"
+                if topic_id is not None
+                else "not found"
+            )
         super().__init__(
             status_code=404,
-            message=message or f"topic not found: topic_id={topic_id}",
+            message=message,
             body=body,
             code=code,
         )
