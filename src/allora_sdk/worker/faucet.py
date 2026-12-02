@@ -16,8 +16,9 @@ The calls here are synchronous (``requests``); the worker runs them in a thread.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
@@ -221,10 +222,35 @@ def _retry_after_secs(resp: requests.Response) -> Optional[float]:
         return None
 
 
+_RFC3339_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt ](?P<time>\d{2}:\d{2}:\d{2})"
+    r"(?:\.(?P<frac>\d+))?"
+    r"(?P<tz>[Zz]|[+-]\d{2}:?\d{2})?$"
+)
+
+
 def _parse_time(raw: Any) -> Optional[datetime]:
-    if not isinstance(raw, str) or not raw:
+    """Parse an RFC3339 / RFC3339Nano timestamp into a tz-aware datetime (Python 3.10+ safe)."""
+    if not isinstance(raw, str) or not raw.strip():
         return None
+    match = _RFC3339_RE.match(raw.strip())
+    if not match:
+        return None
+
+    frac = match.group("frac")
+    frac_str = f".{(frac + '000000')[:6]}" if frac else ""
+
+    tz = match.group("tz")
+    if tz is None or tz.upper() == "Z":
+        tz_str = "+00:00"
+    elif ":" not in tz:
+        tz_str = f"{tz[:3]}:{tz[3:]}"
+    else:
+        tz_str = tz
+
+    normalized = f"{match.group('date')}T{match.group('time')}{frac_str}{tz_str}"
     try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(normalized)
     except ValueError:
         return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)

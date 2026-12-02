@@ -19,7 +19,7 @@ import pytest
 import requests
 
 from allora_sdk.rpc_client.config import DEFAULT_FORGE_URL, AlloraNetworkConfig
-from allora_sdk.worker.faucet import FaucetOutcome, ForgeFaucet
+from allora_sdk.worker.faucet import FaucetOutcome, ForgeFaucet, _parse_time
 from allora_sdk.worker.worker import FAUCET_REQUEST_BELOW_UALLO, AlloraWorker
 
 # Synthetic address: bech32 of bytes 1..20, not a real wallet.
@@ -409,3 +409,49 @@ async def test_mock_network_without_explicit_forge_url_sends_nothing() -> None:
     outcome, post, _ = await _run(worker)
     assert outcome == FaucetOutcome.SKIPPED
     post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "raw,expected_us,expected_tz_offset_secs",
+    [
+        ("2030-01-02T03:04:05Z", 0, 0),
+        ("2030-01-02T03:04:05.5Z", 500_000, 0),
+        ("2030-01-02T03:04:05.12Z", 120_000, 0),
+        ("2030-01-02T03:04:05.123Z", 123_000, 0),
+        ("2030-01-02T03:04:05.1234Z", 123_400, 0),
+        ("2030-01-02T03:04:05.12345Z", 123_450, 0),
+        ("2030-01-02T03:04:05.123456Z", 123_456, 0),
+        ("2030-01-02T03:04:05.1234567Z", 123_456, 0),
+        ("2030-01-02T03:04:05.123456789+00:00", 123_456, 0),
+        ("2030-01-02T03:04:05.5+00:00", 500_000, 0),
+        ("2030-01-02T03:04:05.12345-05:00", 123_450, -5 * 3600),
+        ("2030-01-02T03:04:05.12345", 123_450, 0),
+    ],
+)
+def test_parse_time_handles_rfc3339nano_fractional_digits(
+    raw: str, expected_us: int, expected_tz_offset_secs: int
+) -> None:
+    dt = _parse_time(raw)
+    assert dt is not None
+    assert dt.year == 2030 and dt.month == 1 and dt.day == 2
+    assert dt.hour == 3 and dt.minute == 4 and dt.second == 5
+    assert dt.microsecond == expected_us
+    assert dt.tzinfo is not None
+    offset = dt.utcoffset()
+    assert offset is not None
+    assert int(offset.total_seconds()) == expected_tz_offset_secs
+
+
+@pytest.mark.parametrize("raw", [None, "", "   ", "not-a-timestamp", "2030-13-02T03:04:05Z", 12345])
+def test_parse_time_rejects_invalid_values(raw: Any) -> None:
+    assert _parse_time(raw) is None
+
+
+@pytest.mark.asyncio
+async def test_quota_429_status_parses_variable_fractional_rfc3339nano() -> None:
+    status = _http(200, {"next_available_at": "2030-01-02T03:04:05.12345Z"})
+    worker = _worker()
+    outcome, _, _ = await _run(worker, post=_http(429, {"error": "quota"}), get=status)
+    assert outcome == FaucetOutcome.QUOTA_EXHAUSTED
+    expected = datetime(2030, 1, 2, 3, 4, 5, 123450, tzinfo=timezone.utc).timestamp()
+    assert worker._faucet_not_before == expected
