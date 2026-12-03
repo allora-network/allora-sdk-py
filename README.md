@@ -345,6 +345,10 @@ Gateway calls use `Authorization: Bearer {key}`.
 Prefer `network_inference_normalized` for display prices. Historical access
 needs a minimum account balance.
 
+Retries are off by default; pass `backoff=Backoff.default()` to retry
+transient failures (408, 429, 5xx, connection errors) with exponential
+backoff. See [`docs/FORGE_API_CLIENT.md`](docs/FORGE_API_CLIENT.md#retries).
+
 ### Errors
 
 Gateway, transport, and response-decoding errors subclass `APIError` (and

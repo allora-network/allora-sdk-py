@@ -6,8 +6,6 @@ import asyncio
 import json
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import (
     Dict,
     List,
@@ -24,6 +22,7 @@ from urllib.parse import urlencode, urljoin
 import aiohttp
 from pydantic import BaseModel, ValidationError
 
+from .backoff import Backoff, BackoffFetcher, _header, _parse_retry_after
 from .errors import (
     APIError,
     AlloraAPIError,
@@ -70,59 +69,6 @@ def _require_topic_id(topic_id: object) -> int:
         raise ValueError(f"topic_id must be a non-negative int, got {topic_id!r}")
     return topic_id
 
-
-def _parse_retry_after(
-    value: object,
-    *,
-    allow_http_date: bool = True,
-    now: Optional[datetime] = None,
-) -> Optional[float]:
-    """Parse ``Retry-After`` (delta-seconds or HTTP-date) or JSON ``retry_after``."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        try:
-            seconds = float(value)
-        except (ValueError, OverflowError):
-            return None
-        if not math.isfinite(seconds) or seconds < 0:
-            return None
-        return 0.0 if seconds == 0 else seconds
-    if not isinstance(value, str):
-        return None
-
-    text = value.strip()
-    if not text:
-        return None
-
-    # Reject non-ASCII digits (e.g. "١٠", "²") and underscore separators ("1_000").
-    if text.isascii() and "_" not in text and text[0] not in "+-":
-        try:
-            seconds = float(text)
-        except (ValueError, OverflowError):
-            pass
-        else:
-            if not math.isfinite(seconds) or seconds < 0:
-                return None
-            return 0.0 if seconds == 0 else seconds
-
-    if not allow_http_date:
-        return None
-
-    try:
-        when = parsedate_to_datetime(text)
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    ref = datetime.now(timezone.utc) if now is None else now
-    return max(0.0, (when - ref).total_seconds())
-
-
-def _header(headers: Mapping[str, str], name: str) -> Optional[str]:
-    """Case-insensitive header lookup."""
-    wanted = name.lower()
-    return next((v for k, v in headers.items() if k.lower() == wanted), None)
 
 
 @dataclass
@@ -286,6 +232,12 @@ class AlloraAPIClient:
 
     Requires a Developer Portal key (``forge_sk_…``). Requests use
     ``Authorization: Bearer {api_key}``.
+
+    Retries are off by default. Pass ``backoff=Backoff.default()`` (or a
+    ``Backoff(base_delay, max_delay, jitter)``) to retry transient failures;
+    see ``allora_sdk.api_client.backoff``. ``timeout`` then also bounds the
+    whole call (attempts plus retry waits); each attempt receives only the
+    remaining budget (matching Go's client timeout).
     """
 
     def __init__(
@@ -296,6 +248,7 @@ class AlloraAPIClient:
         network: Network | str = Network.MAINNET,
         timeout: float = 30.0,
         fetcher: Optional[Fetcher] = None,
+        backoff: Optional[Backoff] = None,
     ) -> None:
         if not isinstance(api_key, str):
             raise ValueError("ALLORA_API_KEY is required (forge_sk_…)")
@@ -317,6 +270,16 @@ class AlloraAPIClient:
                 f"unsupported network {network!r} (want testnet|mainnet|offchain)"
             ) from exc
 
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValueError(
+                f"timeout must be a finite non-negative number, got {timeout!r}"
+            )
+
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.network = network
@@ -325,6 +288,10 @@ class AlloraAPIClient:
         self.fetcher: Fetcher = (
             fetcher if fetcher is not None else DefaultFetcher(timeout=timeout)
         )
+        if backoff is not None:
+            self.fetcher = BackoffFetcher(
+                self.fetcher, backoff, total_timeout=timeout
+            )
 
     async def __aenter__(self) -> AlloraAPIClient:
         return self
