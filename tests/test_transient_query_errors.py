@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import requests
 from grpclib.const import Status
 from grpclib.exceptions import GRPCError, ProtocolError, StreamTerminatedError
 
@@ -53,6 +54,27 @@ def test_httpx_transport_errors_are_transient() -> None:
     assert is_transient_query_error(httpx.ConnectError("reset"))
 
 
+def _requests_http_error(status_code: int) -> requests.exceptions.HTTPError:
+    response = requests.Response()
+    response.status_code = status_code
+    err = requests.exceptions.HTTPError(f"http {status_code}")
+    err.response = response
+    return err
+
+
+def test_requests_transport_errors_are_transient() -> None:
+    # These inherit OSError, not builtin TimeoutError / ConnectionError.
+    assert not isinstance(requests.exceptions.Timeout(), TimeoutError)
+    assert not isinstance(requests.exceptions.ConnectionError(), ConnectionError)
+    assert is_transient_query_error(requests.exceptions.Timeout("late"))
+    assert is_transient_query_error(requests.exceptions.ConnectTimeout("late"))
+    assert is_transient_query_error(requests.exceptions.ReadTimeout("late"))
+    assert is_transient_query_error(requests.exceptions.ConnectionError("reset"))
+    assert is_transient_query_error(_requests_http_error(503))
+    assert not is_transient_query_error(_requests_http_error(400))
+    assert not is_transient_query_error(_requests_http_error(404))
+
+
 def _status_error(status_code: int) -> httpx.HTTPStatusError:
     request = httpx.Request("GET", "http://lcd.example/permission")
     response = httpx.Response(status_code, request=request)
@@ -71,6 +93,8 @@ async def test_payload_permission_maps_retryable_transport_errors() -> None:
     for err in (
         httpx.ConnectTimeout("late"),
         httpx.ConnectError("reset"),
+        requests.exceptions.Timeout("late"),
+        requests.exceptions.ConnectionError("reset"),
         _status_error(503),
         _status_error(500),
         StreamTerminatedError("rst"),

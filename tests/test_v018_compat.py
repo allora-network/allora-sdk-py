@@ -82,13 +82,9 @@ async def test_can_submit_inference_uses_new_query():
         return_value=SimpleNamespace(can_submit_inference_payload=True)
     )
     query.can_submit_worker_payload = AsyncMock()
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission", new_callable=AsyncMock
-    ) as v9:
-        assert await can_submit_inference(query, "allo1a", 1) is True
+    assert await can_submit_inference(query, "allo1a", 1) is True
     query.can_submit_inference_payload.assert_awaited_once()
     query.can_submit_worker_payload.assert_not_called()
-    v9.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -111,82 +107,65 @@ async def test_permission_falls_back_on_grpc_unimplemented():
     query.can_submit_inference_payload = AsyncMock(
         side_effect=GRPCError(Status.UNIMPLEMENTED, "unknown method", None)
     )
-    query.can_submit_worker_payload = AsyncMock()
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission",
-        new=AsyncMock(return_value=True),
-    ) as v9:
-        assert await can_submit_forecast(query, "allo1a", 1) is True
-    v9.assert_awaited_once()
-    query.can_submit_worker_payload.assert_not_called()
+    query.can_submit_worker_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_worker_payload=True)
+    )
+    assert await can_submit_forecast(query, "allo1a", 1) is True
+    query.can_submit_worker_payload.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_permission_falls_back_on_http_501():
     query = Mock()
     query.can_submit_inference_payload = AsyncMock(side_effect=_http_error(501))
-    query.can_submit_worker_payload = AsyncMock()
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission",
-        new=AsyncMock(return_value=False),
-    ) as v9:
-        assert await can_submit_inference(query, "allo1a", 1) is False
-    v9.assert_awaited_once()
-    query.can_submit_worker_payload.assert_not_called()
+    query.can_submit_worker_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_worker_payload=False)
+    )
+    assert await can_submit_inference(query, "allo1a", 1) is False
+    query.can_submit_worker_payload.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_permission_http_404_uses_v9_and_latches():
+async def test_permission_http_404_uses_v10_worker_and_latches():
     query = Mock()
     query.can_submit_inference_payload = AsyncMock(side_effect=_http_error(404))
-    query.can_submit_worker_payload = AsyncMock()
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission",
-        new=AsyncMock(return_value=True),
-    ) as v9:
-        assert await can_submit_inference(query, "allo1a", 1) is True
-        query.can_submit_inference_payload.reset_mock()
-        assert await can_submit_inference(query, "allo1a", 1) is True
+    query.can_submit_worker_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_worker_payload=True)
+    )
+    assert await can_submit_inference(query, "allo1a", 1) is True
+    query.can_submit_inference_payload.reset_mock()
+    assert await can_submit_inference(query, "allo1a", 1) is True
     query.can_submit_inference_payload.assert_not_called()
-    query.can_submit_worker_payload.assert_not_called()
-    assert v9.await_count == 2
+    assert query.can_submit_worker_payload.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_permission_http_404_on_v9_does_not_latch():
+async def test_permission_http_404_on_v10_worker_does_not_latch():
     query = Mock()
     query.can_submit_inference_payload = AsyncMock(side_effect=_http_error(404))
-    query.can_submit_worker_payload = AsyncMock()
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission",
-        new=AsyncMock(side_effect=_http_error(404)),
-    ) as v9:
-        with pytest.raises(PermissionQueryUnavailable):
-            await can_submit_inference(query, "allo1a", 1)
-    query.can_submit_worker_payload.assert_not_called()
-    v9.assert_awaited_once()
+    query.can_submit_worker_payload = AsyncMock(side_effect=_http_error(404))
+    with pytest.raises(PermissionQueryUnavailable):
+        await can_submit_inference(query, "allo1a", 1)
+    query.can_submit_worker_payload.assert_awaited_once()
     # The split route is tried again; a later v0.18 answer is still used.
     query.can_submit_inference_payload = AsyncMock(
         return_value=SimpleNamespace(can_submit_inference_payload=True)
     )
     assert await can_submit_inference(query, "allo1a", 1) is True
-    query.can_submit_worker_payload.assert_not_called()
+    query.can_submit_worker_payload.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_permission_v9_transport_error_does_not_latch():
+async def test_permission_v10_worker_transport_error_does_not_latch():
     query = Mock()
     query.can_submit_inference_payload = AsyncMock(
         side_effect=GRPCError(Status.UNIMPLEMENTED, "unknown method", None)
     )
-    query.can_submit_worker_payload = AsyncMock()
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission",
-        new=AsyncMock(side_effect=TimeoutError("deadline")),
-    ):
-        with pytest.raises(PermissionQueryUnavailable):
-            await can_submit_inference(query, "allo1a", 1)
+    query.can_submit_worker_payload = AsyncMock(side_effect=TimeoutError("deadline"))
+    with pytest.raises(PermissionQueryUnavailable):
+        await can_submit_inference(query, "allo1a", 1)
     assert query.can_submit_inference_payload.await_count == 1
+    query.can_submit_worker_payload.assert_awaited_once()
     query.can_submit_inference_payload.reset_mock()
     query.can_submit_inference_payload.side_effect = None
     query.can_submit_inference_payload.return_value = SimpleNamespace(
@@ -194,33 +173,30 @@ async def test_permission_v9_transport_error_does_not_latch():
     )
     assert await can_submit_inference(query, "allo1a", 1) is True
     query.can_submit_inference_payload.assert_awaited_once()
-    query.can_submit_worker_payload.assert_not_called()
+    query.can_submit_worker_payload.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_v9_missing_after_latch_clears_it():
+async def test_v10_worker_missing_after_latch_clears_it():
     query = Mock()
     query.can_submit_inference_payload = AsyncMock(
         side_effect=GRPCError(Status.UNIMPLEMENTED, "unknown method", None)
     )
-    query.can_submit_worker_payload = AsyncMock()
-    v9 = AsyncMock(
+    query.can_submit_worker_payload = AsyncMock(
         side_effect=[
-            True,
+            SimpleNamespace(can_submit_worker_payload=True),
             GRPCError(Status.UNIMPLEMENTED, "unknown method", None),
         ]
     )
-    with patch("allora_sdk.rpc_client.compat._v9_worker_permission", new=v9):
-        assert await can_submit_inference(query, "allo1a", 1) is True
-        query.can_submit_inference_payload = AsyncMock(
-            return_value=SimpleNamespace(can_submit_inference_payload=True)
-        )
-        with pytest.raises(PermissionQueryUnavailable):
-            await can_submit_inference(query, "allo1a", 1)
-        assert await can_submit_inference(query, "allo1a", 1) is True
+    assert await can_submit_inference(query, "allo1a", 1) is True
+    query.can_submit_inference_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_inference_payload=True)
+    )
+    with pytest.raises(PermissionQueryUnavailable):
+        await can_submit_inference(query, "allo1a", 1)
+    assert await can_submit_inference(query, "allo1a", 1) is True
     query.can_submit_inference_payload.assert_awaited_once()
-    query.can_submit_worker_payload.assert_not_called()
-    assert v9.await_count == 2
+    assert query.can_submit_worker_payload.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -232,19 +208,16 @@ async def test_permission_remembers_legacy_after_unimplemented():
     query.can_submit_inference_payload = AsyncMock(
         side_effect=GRPCError(Status.UNIMPLEMENTED, "unknown method", None)
     )
-    query.can_submit_worker_payload = AsyncMock()
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission",
-        new=AsyncMock(return_value=True),
-    ) as v9:
-        assert await can_submit_forecast(query, "allo1a", 1) is True
-        query.can_submit_forecaster_payload.reset_mock()
-        query.can_submit_inference_payload.reset_mock()
-        assert await can_submit_forecast(query, "allo1a", 1) is True
+    query.can_submit_worker_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_worker_payload=True)
+    )
+    assert await can_submit_forecast(query, "allo1a", 1) is True
+    query.can_submit_forecaster_payload.reset_mock()
+    query.can_submit_inference_payload.reset_mock()
+    assert await can_submit_forecast(query, "allo1a", 1) is True
     query.can_submit_forecaster_payload.assert_not_called()
     query.can_submit_inference_payload.assert_not_called()
-    query.can_submit_worker_payload.assert_not_called()
-    assert v9.await_count == 2
+    assert query.can_submit_worker_payload.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -256,12 +229,8 @@ async def test_forecast_does_not_use_worker_query_when_split_rpc_exists():
         return_value=SimpleNamespace(can_submit_inference_payload=True)
     )
     query.can_submit_worker_payload = AsyncMock()
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission", new_callable=AsyncMock
-    ) as v9:
-        with pytest.raises(GRPCError):
-            await can_submit_forecast(query, "allo1a", 1)
-    v9.assert_not_called()
+    with pytest.raises(GRPCError):
+        await can_submit_forecast(query, "allo1a", 1)
     query.can_submit_worker_payload.assert_not_called()
 
 
@@ -271,7 +240,9 @@ async def test_legacy_latch_is_per_query_client():
     query_v017 = Mock()
     query_v017.can_submit_forecaster_payload = AsyncMock(side_effect=unimplemented)
     query_v017.can_submit_inference_payload = AsyncMock(side_effect=unimplemented)
-    query_v017.can_submit_worker_payload = AsyncMock()
+    query_v017.can_submit_worker_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_worker_payload=True)
+    )
 
     query_v018 = Mock()
     query_v018.can_submit_forecaster_payload = AsyncMock(
@@ -279,87 +250,49 @@ async def test_legacy_latch_is_per_query_client():
     )
     query_v018.can_submit_worker_payload = AsyncMock()
 
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission",
-        new=AsyncMock(return_value=True),
-    ) as v9:
-        assert await can_submit_forecast(query_v017, "allo1a", 1) is True
-        assert await can_submit_forecast(query_v018, "allo1a", 1) is False
+    assert await can_submit_forecast(query_v017, "allo1a", 1) is True
+    assert await can_submit_forecast(query_v018, "allo1a", 1) is False
     query_v018.can_submit_forecaster_payload.assert_awaited_once()
     query_v018.can_submit_worker_payload.assert_not_called()
-    query_v017.can_submit_worker_payload.assert_not_called()
-    v9.assert_awaited_once()
+    query_v017.can_submit_worker_payload.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_grpc_unimplemented_calls_v9_stub_not_v10_worker(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from grpclib.client import Channel
+async def test_grpc_unimplemented_calls_v10_worker_payload():
+    from allora_sdk.rpc_client.protos.emissions.v10 import CanSubmitWorkerPayloadRequest
 
-    from allora_sdk.rpc_client import compat as compat_mod
-
-    class _Channel(Channel):
-        def __init__(self) -> None:
-            self.marker = "v10-channel"
-
-    seen: dict[str, object] = {}
-
-    class _Stub:
-        def __init__(self, channel: object, **kwargs: object) -> None:
-            seen["channel"] = channel
-            seen["timeout"] = kwargs.get("timeout")
-
-        async def can_submit_worker_payload(self, message: object) -> SimpleNamespace:
-            seen["message"] = message
-            return SimpleNamespace(can_submit_worker_payload=True)
-
-    monkeypatch.setattr(compat_mod, "V9QueryServiceStub", _Stub)
-
-    channel = _Channel()
     query = Mock()
-    query.channel = channel
-    query.timeout = 10
-    query.deadline = None
-    query.metadata = None
     query.can_submit_inference_payload = AsyncMock(
         side_effect=GRPCError(Status.UNIMPLEMENTED, "unknown method", None)
     )
-    query.can_submit_worker_payload = AsyncMock()
+    query.can_submit_worker_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_worker_payload=True)
+    )
 
     assert await can_submit_inference(query, "allo1a", 7) is True
-    assert seen["channel"] is channel
-    assert seen["timeout"] == 10
-    message = seen["message"]
-    assert getattr(message, "topic_id") == 7
-    assert getattr(message, "address") == "allo1a"
-    query.can_submit_worker_payload.assert_not_called()
+    message = query.can_submit_worker_payload.await_args.args[0]
+    assert isinstance(message, CanSubmitWorkerPayloadRequest)
+    assert message.topic_id == 7
+    assert message.address == "allo1a"
 
 
 @pytest.mark.asyncio
-async def test_rest_404_probes_v9_path_not_v10_worker():
-    import httpx
-
-    request = httpx.Request("GET", "http://lcd.example/v9")
-    response = httpx.Response(
-        200,
-        request=request,
-        text='{"canSubmitWorkerPayload": false}',
-    )
-    session = Mock()
-    session.get = AsyncMock(return_value=response)
-
+async def test_rest_404_calls_v10_worker_not_a_v9_url():
     query = Mock()
     query.base_url = "http://lcd.example"
-    query.session = session
+    query.session = Mock()
+    query.session.get = AsyncMock()
     query.can_submit_inference_payload = AsyncMock(side_effect=_http_error(404))
-    query.can_submit_worker_payload = AsyncMock()
+    query.can_submit_worker_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_worker_payload=False)
+    )
 
     assert await can_submit_inference(query, "allo1a", 7) is False
-    session.get.assert_awaited_once_with(
-        "http://lcd.example/emissions/v9/can_submit_worker_payload/7/allo1a"
-    )
-    query.can_submit_worker_payload.assert_not_called()
+    query.session.get.assert_not_called()
+    query.can_submit_worker_payload.assert_awaited_once()
+    message = query.can_submit_worker_payload.await_args.args[0]
+    assert message.topic_id == 7
+    assert message.address == "allo1a"
 
 
 @pytest.mark.asyncio
@@ -429,21 +362,20 @@ async def test_payload_permission_http_400_propagates():
 
 
 @pytest.mark.asyncio
-async def test_payload_permission_v9_denial_is_false():
+async def test_payload_permission_v10_worker_denial_is_false():
     query = Mock()
     query.can_submit_inference_payload = AsyncMock(
         side_effect=GRPCError(Status.UNIMPLEMENTED, "unknown method", None)
     )
-    with patch(
-        "allora_sdk.rpc_client.compat._v9_worker_permission",
-        new=AsyncMock(return_value=False),
-    ):
-        assert (
-            await payload_permission(
-                query, "allo1a", 1, has_inference=True, has_forecast=False
-            )
-            is False
+    query.can_submit_worker_payload = AsyncMock(
+        return_value=SimpleNamespace(can_submit_worker_payload=False)
+    )
+    assert (
+        await payload_permission(
+            query, "allo1a", 1, has_inference=True, has_forecast=False
         )
+        is False
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,34 +1,32 @@
 """Compatibility helpers for chain v0.17.x while speaking v0.18 protos.
 
 Generated call sites use the v0.18 names. When a node does not serve the split
-permission queries, these helpers read ``emissions.v9.CanSubmitWorkerPayload``
-and remember that only after the v9 call returns a boolean.
+permission queries, these helpers read ``emissions.v10.CanSubmitWorkerPayload``
+and remember that only after the call returns a boolean.
+
+v0.17.2 registers the v10 query server. It still defines the v9 proto, but it
+does not register the v9 query server, so ``emissions.v9.CanSubmitWorkerPayload``
+is unimplemented. On v0.18 the same v10 method is inferer permission only, so
+a forecast uses it only when the split inference method is missing too.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import warnings
 from typing import Any, Awaitable, Callable, Literal, NoReturn
 from weakref import WeakKeyDictionary
 
 import httpx
-from grpclib.client import Channel
+import requests
 from grpclib.const import Status
 from grpclib.exceptions import GRPCError, StreamTerminatedError
 
-from allora_sdk.rpc_client.protos.emissions.v9 import (
-    CanSubmitWorkerPayloadRequest as V9CanSubmitWorkerPayloadRequest,
-)
-from allora_sdk.rpc_client.protos.emissions.v9 import (
-    CanSubmitWorkerPayloadResponse as V9CanSubmitWorkerPayloadResponse,
-)
-from allora_sdk.rpc_client.protos.emissions.v9 import (
-    QueryServiceStub as V9QueryServiceStub,
-)
 from allora_sdk.rpc_client.protos.emissions.v10 import (
     CanSubmitForecasterPayloadRequest,
     CanSubmitInferencePayloadRequest,
+    CanSubmitWorkerPayloadRequest,
 )
 
 logger = logging.getLogger("allora_sdk")
@@ -64,9 +62,13 @@ class PermissionQueryUnavailable(Exception):
 def is_transient_query_error(err: BaseException) -> bool:
     """True when a chain query failed in transit and did not return an answer.
 
-    Builtin timeouts and connection errors cover gRPC sockets. httpx covers
-    the REST client. HTTP 408/429/500/502/503/504 are the same failures as
-    the gateway writes them.
+    Builtin timeouts and connection errors cover gRPC sockets. ``httpx`` covers
+    the current ``requests_async`` session, which is an httpx client.
+    ``requests.Timeout`` and ``requests.ConnectionError`` are separate types:
+    they inherit ``OSError``, not the builtin ``TimeoutError`` / ``ConnectionError``,
+    and not ``httpx.TransportError``. HTTP 408/429/500/502/503/504 are the same
+    failures as the gateway writes them. A ``requests`` HTTP error with another
+    status is an answer, not a transport failure.
     """
     if isinstance(err, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
         return True
@@ -76,17 +78,22 @@ def is_transient_query_error(err: BaseException) -> bool:
         return True
     if isinstance(err, httpx.TransportError):
         return True
+    if isinstance(
+        err, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+    ):
+        return True
     return _http_status(err) in _TRANSIENT_HTTP_STATUSES
 
 
-# Query clients whose v10 permission method was missing and whose v9
-# CanSubmitWorkerPayload returned a boolean. One flag covers both roles.
-_v9_clients: WeakKeyDictionary[Any, bool] = WeakKeyDictionary()
+# Query clients whose split permission methods were missing and whose v10
+# CanSubmitWorkerPayload returned a boolean. One flag covers both roles:
+# on v0.17.2 that RPC is the combined worker gate.
+_legacy_clients: WeakKeyDictionary[Any, bool] = WeakKeyDictionary()
 
 
 def reset_permission_query_fallback() -> None:
     """Clear remembered v0.17 permission routing (for tests)."""
-    _v9_clients.clear()
+    _legacy_clients.clear()
 
 
 def epoch_nonce(event: Any, legacy_attr: str) -> int:
@@ -146,55 +153,29 @@ def _raise_unavailable(err: Exception) -> NoReturn:
     raise err
 
 
-async def _v9_worker_permission_grpc(
+async def _v10_combined_worker_permission(
     query_client: Any,
     address: str,
     topic_id: int,
 ) -> bool:
-    """``emissions.v9.QueryService/CanSubmitWorkerPayload`` on the v10 channel."""
-    stub = V9QueryServiceStub(
-        query_client.channel,
-        timeout=getattr(query_client, "timeout", None),
-        deadline=getattr(query_client, "deadline", None),
-        metadata=getattr(query_client, "metadata", None),
-    )
-    resp = await stub.can_submit_worker_payload(
-        V9CanSubmitWorkerPayloadRequest(topic_id=topic_id, address=address)
-    )
+    """``emissions.v10.QueryService/CanSubmitWorkerPayload``.
+
+    v0.17.2 serves this as the combined worker gate (topic worker, global
+    worker, or global actor). v0.18 keeps the method as an inferer-only alias.
+    The generated stub warns that the method is deprecated; that warning is
+    the v0.18 note, and this call is the v0.17 path.
+    """
+    call = getattr(query_client, "can_submit_worker_payload", None)
+    if call is None:
+        raise PermissionQueryUnavailable(
+            "query client has no emissions.v10 CanSubmitWorkerPayload"
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        resp = await call(
+            CanSubmitWorkerPayloadRequest(topic_id=topic_id, address=address)
+        )
     return bool(resp.can_submit_worker_payload)
-
-
-async def _v9_worker_permission_rest(
-    query_client: Any,
-    address: str,
-    topic_id: int,
-) -> bool:
-    """v0.17 combined permission. The v10 worker route is a different RPC."""
-    url = (
-        f"{query_client.base_url.rstrip('/')}"
-        f"/emissions/v9/can_submit_worker_payload/{topic_id}/{address}"
-    )
-    response = await query_client.session.get(url)
-    response.raise_for_status()
-    parsed = V9CanSubmitWorkerPayloadResponse().from_json(
-        response.text, ignore_unknown_fields=True
-    )
-    return bool(parsed.can_submit_worker_payload)
-
-
-async def _v9_worker_permission(
-    query_client: Any,
-    address: str,
-    topic_id: int,
-) -> bool:
-    """Combined v0.17 worker permission for ``address`` on ``topic_id``."""
-    if isinstance(getattr(query_client, "channel", None), Channel):
-        return await _v9_worker_permission_grpc(query_client, address, topic_id)
-    if isinstance(getattr(query_client, "base_url", None), str):
-        return await _v9_worker_permission_rest(query_client, address, topic_id)
-    raise PermissionQueryUnavailable(
-        "query client has no v0.17 CanSubmitWorkerPayload surface"
-    )
 
 
 async def _inference_method_is_served(
@@ -204,8 +185,8 @@ async def _inference_method_is_served(
 ) -> bool:
     """Whether ``CanSubmitInferencePayload`` exists on this client.
 
-    A forecast may use the v9 worker query only when this method is missing.
-    On v0.18 the v10 worker alias is inferer permission, so it is the wrong
+    A forecast may use the v10 combined worker query only when this method is
+    missing. On v0.18 that alias is inferer permission, so it is the wrong
     answer for a forecast.
     """
     try:
@@ -219,32 +200,34 @@ async def _inference_method_is_served(
     return True
 
 
-async def _remembered_v9_permission(
+async def _remembered_combined_permission(
     query_client: Any,
     address: str,
     topic_id: int,
 ) -> bool:
-    """Read v9. If the node no longer serves it, forget it for the next call."""
+    """Read the v10 combined query. Forget the client if that route is gone."""
     try:
-        return await _v9_worker_permission(query_client, address, topic_id)
+        return await _v10_combined_worker_permission(query_client, address, topic_id)
     except Exception as err:
         if _is_missing_method_error(err):
-            _v9_clients.pop(query_client, None)
+            _legacy_clients.pop(query_client, None)
         _raise_unavailable(err)
 
 
-async def _v9_permission_and_remember(
+async def _combined_permission_and_remember(
     query_client: Any,
     address: str,
     topic_id: int,
 ) -> bool:
-    """Read v9 and remember the client only when that call returns a boolean."""
+    """Read v10 CanSubmitWorkerPayload and remember the client on a boolean."""
     try:
-        allowed = await _v9_worker_permission(query_client, address, topic_id)
+        allowed = await _v10_combined_worker_permission(
+            query_client, address, topic_id
+        )
     except Exception as err:
         _raise_unavailable(err)
-    _v9_clients[query_client] = True
-    logger.info("Using emissions.v9 CanSubmitWorkerPayload (v0.17 compatibility)")
+    _legacy_clients[query_client] = True
+    logger.info("Using emissions.v10 CanSubmitWorkerPayload (v0.17 compatibility)")
     return allowed
 
 
@@ -258,11 +241,12 @@ async def _query_with_legacy_fallback(
 ) -> bool:
     """Call a v0.18 permission query, falling back only on v0.17 nodes.
 
-    A transport failure or a v9 miss raises ``PermissionQueryUnavailable``.
-    The next call tries v10 again when v9 has been forgotten.
+    A transport failure, or a combined v10 query that does not answer, raises
+    ``PermissionQueryUnavailable``. The next call tries the split method again
+    when the combined route has been forgotten.
     """
-    if query_client in _v9_clients:
-        return await _remembered_v9_permission(query_client, address, topic_id)
+    if query_client in _legacy_clients:
+        return await _remembered_combined_permission(query_client, address, topic_id)
 
     try:
         return await new_call()
@@ -273,7 +257,9 @@ async def _query_with_legacy_fallback(
             query_client, address, topic_id
         ):
             raise
-        return await _v9_permission_and_remember(query_client, address, topic_id)
+        return await _combined_permission_and_remember(
+            query_client, address, topic_id
+        )
 
 
 async def can_submit_inference(
@@ -323,7 +309,7 @@ async def payload_permission(
     """True when every present part of a worker payload is permitted.
 
     An empty payload (neither part) is not permitted. A combined payload needs
-    both permissions. On v0.17 both checks use ``emissions.v9``
+    both permissions. On v0.17 both checks use ``emissions.v10``
     ``CanSubmitWorkerPayload`` once that route has returned a boolean.
     ``can_submit_inference`` and ``can_submit_forecast`` raise
     ``PermissionQueryUnavailable`` when the query does not answer.
