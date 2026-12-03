@@ -830,7 +830,12 @@ class TxManager:
                 #      optimization, not the correctness guarantee.
                 if attempt == pending.max_retries or (pending.timeout and start + pending.timeout < datetime.now()):
                     logger.error("Transaction timed out after multiple attempts")
-                    pending._set_exception(TxTimeoutError())
+                    pending._set_exception(
+                        TxTimeoutError(
+                            "Transaction timed out after multiple attempts",
+                            tx_hash=pending.last_tx_hash,
+                        )
+                    )
                     return
                 logger.debug(f"Transaction timed out, retrying (attempt {attempt + 2})...")
                 continue

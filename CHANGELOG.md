@@ -4,7 +4,7 @@
 
 ## v1.6.0
 
-- A broadcast whose inclusion is still unknown when the submission window closes is `TxTimeoutError` and keeps the original hash. The nonce stays open. `TxExpiredError` is only for a window that closed with no broadcast still able to land.
+- **Breaking:** a broadcast whose inclusion is still unknown when the submission window closes is `TxTimeoutError` and keeps the original hash. The nonce stays open. Callers that treated every closed window as `TxExpiredError` (nonce recorded) must also handle this timeout. `TxExpiredError` is only for a window that closed with no broadcast still able to land.
 - Adapted to Allora chain v0.18.0 (protos from `allora-chain` `dev` until the tag is cut). Inferer and forecaster permissions are split; `InsertWorkerPayload` still carries both parts and is rejected as a whole unless the signer holds both. Forecast permission starts open after migration and is independent of the worker whitelist.
 - **Breaking:** `create_topic` requires keyword-only `max_top_inferers_to_reward` and accepts `enable_forecaster_whitelist` (default `False`). Generated `CreateNewTopicRequest` / `UpdateTopicRequest` gain a zero default for the cap; callers that build those messages by hand must set a cap in the live `[min_top_inferers_to_reward, max_top_inferers_to_reward]` params range (a zero floor still enforces the ceiling). On v0.17 gRPC the extra fields are ignored; `update_topic` therefore does not set a cap there. Forecaster-whitelist messages fail on v0.17.
 - **Breaking:** `TSubmissionWindowOpenEventType` and worker window handling read `nonce` (falling back to `nonce_block_height` / `block_height` only when `nonce` is missing or zero). Autostake uses the same rule for `EventRewardsSettled`.

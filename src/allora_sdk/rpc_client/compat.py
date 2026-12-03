@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import warnings
 from typing import Any, Awaitable, Callable, Literal, NoReturn
 from weakref import WeakKeyDictionary
 
@@ -170,11 +169,11 @@ async def _v10_combined_worker_permission(
         raise PermissionQueryUnavailable(
             "query client has no emissions.v10 CanSubmitWorkerPayload"
         )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        resp = await call(
-            CanSubmitWorkerPayloadRequest(topic_id=topic_id, address=address)
-        )
+    # DeprecationWarning is ignored unless the process opted into it. Do not
+    # filter it here: catch_warnings mutates process-wide filters across awaits.
+    resp = await call(
+        CanSubmitWorkerPayloadRequest(topic_id=topic_id, address=address)
+    )
     return bool(resp.can_submit_worker_payload)
 
 
