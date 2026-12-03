@@ -111,8 +111,9 @@ async def test_timeout_retry_preserves_account_sequence() -> None:
     await manager._attempt_submissions(pending, gas_limit=200_000, account_seq=None)
 
     # never confirmed → ultimately times out (retrieve to avoid a dangling future)
-    with pytest.raises(TxTimeoutError):
+    with pytest.raises(TxTimeoutError) as exc_info:
         await pending.wait()
+    assert exc_info.value.tx_hash == "HASH1"
 
     # attempt 0 used sequence None (fetched inside build); the retry must reuse
     # the used sequence (7), NOT reset to None.

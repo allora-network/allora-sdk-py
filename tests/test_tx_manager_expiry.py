@@ -7,7 +7,8 @@ building/signing/broadcasting again, and sdk:30 from a SYNC broadcast must
 classify the same way. Because the timeout decorator runs before the sequence
 check, a same-sequence rebroadcast of an original that landed just before the
 boundary surfaces as expiry rather than a sequence mismatch — the original must
-still be confirmed before failure is reported.
+still be confirmed first. If that confirmation cannot resolve the hash, the
+outcome is TxTimeoutError carrying it, not TxExpiredError.
 """
 
 from __future__ import annotations
@@ -367,9 +368,10 @@ async def test_retry_expiry_confirms_the_original_landed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_expiry_confirm_query_error_still_surfaces_expiry() -> None:
-    """If the landed-confirmation probe itself fails transiently, the terminal
-    expiry must still resolve the future (no hang, no retry)."""
+async def test_expiry_confirm_query_error_stays_unconfirmed() -> None:
+    """If the landed-confirmation probe itself fails, the original broadcast is
+    unresolved. Resolve the future as a timeout that keeps the hash — no hang,
+    no retry, and not an expiry."""
     tm = Mock()
     tm.get_latest_block = AsyncMock(
         side_effect=[_latest_block(90), _latest_block(101)]
@@ -384,13 +386,17 @@ async def test_expiry_confirm_query_error_still_surfaces_expiry() -> None:
     pending = _pending(manager, timeout_height=100)
     await manager._attempt_submissions(pending, gas_limit=200_000)
 
-    with pytest.raises(TxExpiredError):
+    with pytest.raises(TxTimeoutError) as exc_info:
         await pending.wait()
+    assert exc_info.value.tx_hash == "HASH1"
+    assert "HASH1" in str(exc_info.value)
     assert builds == [1]
 
 
 @pytest.mark.asyncio
-async def test_retry_expiry_without_landed_original_fails_with_expiry() -> None:
+async def test_retry_expiry_without_landed_original_stays_unconfirmed() -> None:
+    """Not-found after the grace window is not proof the broadcast missed the
+    block. Keep it unconfirmed with the original hash."""
     tm = Mock()
     tm.get_latest_block = AsyncMock(
         side_effect=[_latest_block(90), _latest_block(101)]
@@ -403,8 +409,9 @@ async def test_retry_expiry_without_landed_original_fails_with_expiry() -> None:
     pending = _pending(manager, timeout_height=100)
     await manager._attempt_submissions(pending, gas_limit=200_000)
 
-    with pytest.raises(TxExpiredError):
+    with pytest.raises(TxTimeoutError) as exc_info:
         await pending.wait()
+    assert exc_info.value.tx_hash == "HASH1"
     assert builds == [1]
     assert tm.get_latest_block.await_count == 2  # one check per attempt
 
@@ -412,7 +419,8 @@ async def test_retry_expiry_without_landed_original_fails_with_expiry() -> None:
 @pytest.mark.asyncio
 async def test_retry_is_refused_once_tip_reaches_timeout_height() -> None:
     """Attempt 0 goes out at tip 99; by the retry the tip is at the boundary,
-    so the rebuild can only land past it and must be refused."""
+    so the rebuild can only land past it and must be refused. The original
+    broadcast stays unconfirmed."""
     tm = Mock()
     tm.get_latest_block = AsyncMock(
         side_effect=[_latest_block(99), _latest_block(100)]
@@ -425,8 +433,9 @@ async def test_retry_is_refused_once_tip_reaches_timeout_height() -> None:
     pending = _pending(manager, timeout_height=100)
     await manager._attempt_submissions(pending, gas_limit=200_000)
 
-    with pytest.raises(TxExpiredError):
+    with pytest.raises(TxTimeoutError) as exc_info:
         await pending.wait()
+    assert exc_info.value.tx_hash == "HASH1"
     assert builds == [1]
     assert tm.get_latest_block.await_count == 2
 
@@ -552,7 +561,9 @@ async def test_checktx_expired_after_timeout_confirms_the_original(monkeypatch) 
 
 
 @pytest.mark.asyncio
-async def test_checktx_expired_after_timeout_without_landed_original_fails(monkeypatch) -> None:
+async def test_checktx_expired_after_timeout_without_landed_original_stays_unconfirmed(monkeypatch) -> None:
+    """The retry is rejected as expired, and the original hash never shows up
+    in the index. That broadcast is unresolved, so the hash is kept."""
     manager = _real_build_manager()
     _neutralize_signing(manager, monkeypatch)
     manager.tx_client.broadcast_tx = AsyncMock(
@@ -564,8 +575,10 @@ async def test_checktx_expired_after_timeout_without_landed_original_fails(monke
     pending = _pending(manager, max_retries=2, timeout_height=100)
     await manager._attempt_submissions(pending, gas_limit=200_000)
 
-    with pytest.raises(TxExpiredError):
+    with pytest.raises(TxTimeoutError) as exc_info:
         await pending.wait()
+    assert exc_info.value.tx_hash == "HASH1"
+    assert not isinstance(exc_info.value, TxExpiredError)
     assert manager.tx_client.broadcast_tx.await_count == 2
 
 
