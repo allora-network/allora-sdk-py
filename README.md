@@ -81,7 +81,7 @@ await main()
 When you run this snippet, a few things happen:
 - It configures this worker to communicate with our "testnet" network -- a place where no real funds are exchanged.
 - It automatically generates an identity on the platform for you, represented by an `allo` address.  This identity is saved in the same folder from which you run the worker script, and will be auto-detected if you run it again later.
-- It obtains a small amount of ALLO, the compute gas currency of the platform.
+- If you give it a Developer Portal API key (`api_key="forge_sk_..."` or the `ALLORA_API_KEY` environment variable; get one free at https://developer.allora.network), it requests a small amount of testnet ALLO, the compute gas currency of the platform, from the [Forge faucet](https://forge.allora.network/faucet) whenever the wallet runs low. Without a key it logs how to fund the wallet and keeps running. See [`docs/TESTNET_FUNDING.md`](docs/TESTNET_FUNDING.md).
 - It registers your worker to start submitting inferences to [Allora's "sandbox" topic](https://testnet.explorer.allora.network/topics/69) -- a topic for newcomers to figure out their configuration and setup, and to become accustomed to how things work on the platform. **There are no penalties for submitting inaccurate inferences to this topic.**
 
 More resources:
@@ -129,9 +129,10 @@ inference_worker = AlloraWorker.inferer(
     # Specify the inference function directly
     run=my_model,
 
-    # Allora API key -- see https://developer.allora.network for a free key.
-    # This is a convenience feature that allows the worker to fetch ALLO for gas fees on testnet.
-    api_key="UP-...",
+    # Developer Portal API key (forge_sk_...) -- see https://developer.allora.network for a free key.
+    # The same key AlloraAPIClient uses. On testnet the worker uses it to request ALLO for gas
+    # fees from the Forge faucet when its balance runs low. Defaults to $ALLORA_API_KEY.
+    api_key="forge_sk_...",
 
     # `fee_tier` controls how much you pay to ensure your inferences are included within
     # an epoch.  The options are ECO, STANDARD, or PRIORITY -- default is STANDARD.
@@ -241,7 +242,9 @@ client = AlloraRPCClient.testnet(
 #   - CHAIN_ID
 #   - RPC_ENDPOINT
 #   - WEBSOCKET_ENDPOINT
-#   - FAUCET_URL
+#   - FORGE_URL                      (Forge base URL for testnet funding; defaults to
+#                                     https://forge.allora.network when CHAIN_ID is
+#                                     allora-testnet-1. FAUCET_URL is no longer read.)
 #   - FEE_DENOM
 #   - FEE_MIN_GAS_PRICE
 #   - FEE_GRANTER                    (bech32 `allo` address that pays fees via an on-chain grant)

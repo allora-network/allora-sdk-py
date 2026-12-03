@@ -31,7 +31,7 @@ def _make_worker(open_nonces, submit_result=None, query_error=None):
     client = MagicMock()
     client.bank.query.balance = AsyncMock(return_value=MagicMock(balance=MagicMock(amount="1000000000")))
     client.auth.query.account_info = AsyncMock(return_value=MagicMock(info=MagicMock(sequence=7)))
-    client.network = MagicMock(faucet_url=None)
+    client.network = MagicMock(faucet_url=None, forge_url=None)
 
     worker = AlloraWorker(use_case=use_case, client=client, address="allo1test", topic_id=69, polling_interval=999)
     worker._initialized = True

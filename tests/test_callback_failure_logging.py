@@ -124,7 +124,7 @@ async def test_block_not_ready_is_returned_without_an_error_log(make_actor, capl
 
 def _worker(use_case) -> AlloraWorker:
     client = MagicMock()
-    client.network = MagicMock(faucet_url=None)
+    client.network = MagicMock(faucet_url=None, forge_url=None)
     client.bank.query.balance = AsyncMock(return_value=MagicMock(balance=MagicMock(amount="0")))
     worker = AlloraWorker(
         use_case=use_case,

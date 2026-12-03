@@ -146,6 +146,7 @@ asyncio_mode = "auto"
 markers = [
     "asyncio: mark test as async test",
     "integration: live-network smoke tests (optional in CI)",
+    "faucet_e2e: live Forge faucet funding test; spends a testnet payout, runs only with -m faucet_e2e",
 ]
 
 [dependency-groups]

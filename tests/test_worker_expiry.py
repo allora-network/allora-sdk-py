@@ -24,7 +24,7 @@ from allora_sdk.worker.worker import AlloraWorker
 
 def _worker(use_case) -> AlloraWorker:
     client = MagicMock()
-    client.network = MagicMock(faucet_url=None)
+    client.network = MagicMock(faucet_url=None, forge_url=None)
     client.bank = MagicMock()
     client.bank.query = MagicMock()
     client.bank.query.balance = AsyncMock(

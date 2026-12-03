@@ -78,7 +78,7 @@ async def test_hung_submission_releases_the_shared_lock(monkeypatch):
     use_case = MagicMock()
     use_case.name.return_value = "reputer"
     client = MagicMock()
-    client.network = MagicMock(faucet_url=None)
+    client.network = MagicMock(faucet_url=None, forge_url=None)
     worker = AlloraWorker(use_case=use_case, client=client, address="allo1test", topic_id=1, polling_interval=999)
     worker._initialized = True
     worker._ctx = Context()
@@ -100,7 +100,7 @@ async def test_rpc_deadline_inside_the_hold_is_not_reported_as_lock_timeout(monk
     use_case = MagicMock()
     use_case.name.return_value = "reputer"
     client = MagicMock()
-    client.network = MagicMock(faucet_url=None)
+    client.network = MagicMock(faucet_url=None, forge_url=None)
     worker = AlloraWorker(use_case=use_case, client=client, address="allo1test", topic_id=1, polling_interval=999)
     worker._initialized = True
     worker._ctx = Context()
@@ -116,7 +116,7 @@ async def test_rpc_deadline_inside_the_hold_is_not_reported_as_lock_timeout(monk
 def _worker_client_for_submit() -> Mock:
     """Client mock with just the surface _maybe_submit_impl touches."""
     client = Mock()
-    client.network = Mock(faucet_url=None)
+    client.network = Mock(faucet_url=None, forge_url=None)
     client.auth = Mock()
     client.auth.query = Mock()
     client.auth.query.account_info = AsyncMock(return_value=Mock(info=Mock(sequence=0)))

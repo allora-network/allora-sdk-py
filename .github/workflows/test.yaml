@@ -56,7 +56,7 @@ jobs:
         run:  make codegen
 
       - name: Run unit tests
-        run: uv run pytest tests -m "not integration"
+        run: uv run pytest tests -m "not integration and not faucet_e2e"
 
   integration:
     name: integration tests (non-blocking)
