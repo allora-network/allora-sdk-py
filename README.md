@@ -321,8 +321,11 @@ Async HTTP client for the **Forge API Gateway**. Public types match the gateway
 wire JSON (same contract as the Go SDK):
 
 - `get_all_topics()` → `list[Topic]`
-- `get_topic(topic_id)` → `Topic` (+ best-effort `latest_network_inference`)
-- `get_network_inference(topic_id, evm_chain_id=None)` → `NetworkInference`
+- `get_topic(topic_id)` → `Topic`
+- `get_network_inference(topic_id)` → `NetworkInference`
+- `get_historical_inferences(topic_id, *, limit=None, cursor=None)` →
+  `HistoricalInferencesPage` (one page, newest first; pass
+  `page.pagination.next_cursor` as `cursor` for the next page)
 
 Obtain a `forge_sk_…` API key from your Allora Forge key provisioner (legacy
 Upshot `UP-…` keys and the old developer portal key page are not used).
@@ -339,9 +342,23 @@ wire shapes: [`docs/FORGE_API_RESPONSE_SHAPES.md`](docs/FORGE_API_RESPONSE_SHAPE
 
 Gateway calls use `Authorization: Bearer {key}`.
 
-Pass `evm_chain_id` (a `SignatureFormat`, chain id, or legacy slug) when you
-need a populated `NetworkInference.signature`; omitting it sends no
-`evm_chain_id`. Prefer `network_inference_normalized` for display prices.
+Prefer `network_inference_normalized` for display prices. Historical access
+needs a minimum account balance.
+
+### Errors
+
+Gateway, transport, and response-decoding errors subclass `APIError` (and
+`AlloraAPIError`). Invalid local arguments (API key, network, `topic_id`,
+`limit`, or `cursor`) raise `ValueError` before any HTTP call. Import gateway
+error classes (including `InsufficientBalanceError`) from `allora_sdk.api_client`:
+
+| Gateway status | Error |
+|----------------|-------|
+| 402 | `InsufficientBalanceError` |
+| 404 on a topic route | `TopicNotFoundError` when `code` is `topic_not_found`, else `APIError` |
+| `get_topic` id missing from catalog (no HTTP 404) | `TopicNotFoundError` |
+| 429 | `RateLimitError` (`retry_after` seconds from the header or body, or `None`) |
+| other, including 401 and 404 from `/topics` | `APIError` |
 
 ### Breaking changes (wire shapes) — unreleased
 
@@ -352,6 +369,13 @@ need a populated `NetworkInference.signature`; omitting it sends no
 - **`get_network_inference`** replaces `get_inference_by_topic_id`
 - Removed `EmptyInferenceError`
 - Added `get_topic` and `TopicNotFoundError`
+- **`get_network_inference`** no longer takes `evm_chain_id`; removed
+  `SignatureFormat` and the `NetworkInference` signature fields
+  (`signature`, `evm_chain_id`, `consumer_address`, `vector_signature`,
+  `vector_signature_public`, `signature_extra_data`)
+- Added `get_historical_inferences`, `InsufficientBalanceError` (402) and
+  `RateLimitError` (429); HTTP 404 on a topic route raises `TopicNotFoundError`
+  when `code` is `topic_not_found` (otherwise `APIError`)
 
 ### Breaking changes (Upshot → Forge) — v1.5.0
 
@@ -369,7 +393,12 @@ need a populated `NetworkInference.signature`; omitting it sends no
 
 ```python
 import asyncio
-from allora_sdk.api_client import AlloraAPIClient, APIError, Network, SignatureFormat
+from allora_sdk.api_client import (
+    AlloraAPIClient,
+    APIError,
+    InsufficientBalanceError,
+    Network,
+)
 
 async def main():
     async with AlloraAPIClient(
@@ -386,12 +415,12 @@ async def main():
             inference = await client.get_network_inference(topics[0].id)
             print(inference.network_inference_normalized)
 
-            # Optional: request a chain-specific consumer signature
-            signed = await client.get_network_inference(
-                topics[0].id,
-                SignatureFormat.ETHEREUM_SEPOLIA,
-            )
-            print(signed.signature)
+            try:
+                page = await client.get_historical_inferences(topics[0].id, limit=10)
+                for row in page.inferences:
+                    print(row.timestamp_utc, row.combined_value)
+            except InsufficientBalanceError:
+                print("top up your balance for historical data")
         except APIError as e:
             print(f"API error {e.status_code}: {e.message}")
 
@@ -402,6 +431,7 @@ asyncio.run(main())
 
 - **Topics**: Gateway catalog wire shape (`id`, `metadata`, …)
 - **Inferences**: Flat `NetworkInference` (prefer normalized over raw base-unit)
+- **Historical inferences**: Cursor-paged `HistoricalInferencesPage`
 - **Async/await**: Fully asynchronous API
 
 

@@ -17,12 +17,6 @@ class Network(str, Enum):
     OFFCHAIN = "offchain"
 
 
-class SignatureFormat(str, Enum):
-    """Legacy consumer signature format; mapped to ``evm_chain_id`` query when possible."""
-
-    ETHEREUM_SEPOLIA = "ethereum-11155111"
-
-
 def _list_null_placeholder(model: type[BaseModel], field_name: str) -> object:
     """Zero value for a null list element (Go encoding/json element zero)."""
     field = model.model_fields.get(field_name)
@@ -113,18 +107,12 @@ class NetworkInference(_WireModel):
     network_inference_normalized: str = ""
     token_decimals: int = 0
     timestamp: int = 0
-    signature: str = ""
     confidence_interval_percentiles: List[str] = Field(default_factory=list)
     confidence_interval_percentiles_normalized: List[str] = Field(
         default_factory=list
     )
     confidence_interval_values: List[str] = Field(default_factory=list)
     confidence_interval_values_normalized: List[str] = Field(default_factory=list)
-    evm_chain_id: Optional[int] = None
-    consumer_address: str = ""
-    vector_signature: str = ""
-    vector_signature_public: str = ""
-    signature_extra_data: str = ""
 
     @field_validator(
         "consensus_time",
@@ -140,11 +128,7 @@ class NetworkInference(_WireModel):
 
 
 class Topic(_WireModel):
-    """Forge gateway catalog entry — public type equals wire JSON.
-
-    ``latest_network_inference`` is attached client-side by ``get_topic``
-    (best-effort) and is not part of the gateway topics list payload.
-    """
+    """Forge gateway catalog entry — public type equals wire JSON."""
 
     id: int = 0
     creator: str = ""
@@ -155,7 +139,6 @@ class Topic(_WireModel):
     ground_truth_lag: int = 0
     worker_submission_window: int = 0
     created_at: Optional[datetime] = None
-    latest_network_inference: Optional[NetworkInference] = None
 
     @field_validator("created_at", mode="after")
     @classmethod
@@ -179,3 +162,56 @@ class TopicsResponse(_WireModel):
         cls, value: Optional[datetime]
     ) -> Optional[datetime]:
         return _normalize_optional_datetime(value)
+
+
+class HistoricalInference(_WireModel):
+    """One past network inference.
+
+    ``combined_value`` and ``naive_value`` are aligned by position with the
+    page's ``metadata.label_names``.
+    """
+
+    timestamp_utc: Optional[datetime] = None
+    height_tx: int = 0
+    nonce: int = 0
+    combined_value: List[str] = Field(default_factory=list)
+    naive_value: List[str] = Field(default_factory=list)
+
+    @field_validator("timestamp_utc", mode="after")
+    @classmethod
+    def _normalize_timestamp_utc(
+        cls, value: Optional[datetime]
+    ) -> Optional[datetime]:
+        return _normalize_optional_datetime(value)
+
+
+class HistoricalMetadata(_WireModel):
+    """Metadata shared by every row of a historical page."""
+
+    network: str = ""
+    topic_id: int = 0
+    label_names: List[str] = Field(default_factory=list)
+    outlier_resistant: bool = False
+
+
+class HistoricalPagination(_WireModel):
+    """Paging state of a historical page.
+
+    Pass ``next_cursor`` as ``cursor`` to fetch the next (older) page. It is
+    ``None`` on the last page.
+    """
+
+    limit: int = 0
+    next_cursor: Optional[str] = None
+    rows_returned: int = 0
+
+
+class HistoricalInferencesPage(_WireModel):
+    """Gateway ``GET /{network}/historical/inference/{topic_id}`` response.
+
+    Rows are ordered newest first.
+    """
+
+    metadata: HistoricalMetadata = Field(default_factory=HistoricalMetadata)
+    inferences: List[HistoricalInference] = Field(default_factory=list)
+    pagination: HistoricalPagination = Field(default_factory=HistoricalPagination)

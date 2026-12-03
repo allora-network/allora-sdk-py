@@ -6,20 +6,25 @@ import pytest
 from fastapi import Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 from allora_sdk.api_client import (
     APIError,
     AlloraAPIClient,
+    AlloraAPIError,
     DefaultAPIBaseURL,
+    HistoricalInferencesPage,
+    InsufficientBalanceError,
     Network,
     NetworkInference,
-    SignatureFormat,
+    RateLimitError,
     Topic,
     TopicNotFoundError,
 )
 from .mock_data import (
     DOCUMENTED_NETWORK_INFERENCE,
+    GATEWAY_HISTORICAL_72,
     GATEWAY_INFERENCE_72,
     GATEWAY_TOPICS_RESPONSE,
     MockServer,
@@ -46,6 +51,24 @@ def test_constructor_rejects_empty_and_legacy_key():
         AlloraAPIClient("")
     with pytest.raises(ValueError, match="forge_sk_"):
         AlloraAPIClient("UP-deadbeef")
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "forge_sk_secret\r\nX-Injected: 1",
+        "forge_sk_secret\n",
+        "forge_sk_secret\r",
+        "forge_sk_secret\x00",
+        "forge_sk_secret\t",
+        "forge_sk_secret\x7f",
+        "forge_sk_secret\u0085",
+    ],
+)
+def test_constructor_rejects_control_chars_without_echoing_key(bad_key):
+    with pytest.raises(ValueError, match="control characters") as exc_info:
+        AlloraAPIClient(bad_key)
+    assert "forge_sk_secret" not in str(exc_info.value)
 
 
 def test_constructor_defaults_and_overrides():
@@ -77,7 +100,6 @@ def test_network_inference_decodes_wire_fields():
     assert inf.topic_id == 72
     assert inf.network_inference_normalized == "0.00006678"
     assert inf.network_inference == "66780000000000"
-    assert inf.signature == "0xabc"
     assert inf.timestamp_ms == 1784025644244
     assert inf.combined_value[0].value == "0.00006678"
 
@@ -187,7 +209,8 @@ async def test_get_all_topics():
     assert topics[0].ground_truth_lag == 1
     assert topics[0].loss_method == "mse"
     assert topics[0].worker_submission_window == 10
-    assert topics[0].latest_network_inference is None
+    assert "latest_network_inference" not in Topic.model_fields
+    assert not hasattr(topics[0], "latest_network_inference")
 
 
 @pytest.mark.asyncio
@@ -200,19 +223,21 @@ async def test_get_all_topics_rejects_non_object():
 
 
 @pytest.mark.asyncio
-async def test_get_topic_attaches_inference():
+async def test_get_topic_single_catalog_call():
     server = MockServer()
     server.on("/testnet/topics", lambda r: GATEWAY_TOPICS_RESPONSE)
-    server.on("/testnet/inference/72", lambda r: GATEWAY_INFERENCE_72)
+    server.on(
+        "/testnet/inference/72",
+        lambda r: (_ for _ in ()).throw(AssertionError("unexpected inference call")),
+    )
     client = make_client(server)
 
     topic = await client.get_topic(72)
     assert topic.id == 72
-    assert topic.latest_network_inference is not None
-    assert (
-        topic.latest_network_inference.network_inference_normalized
-        == "0.00006678"
-    )
+    assert topic.metadata == "BTC 5min"
+    assert not hasattr(topic, "latest_network_inference")
+    assert len(server.requests) == 1
+    assert server.requests[0].url.path == "/testnet/topics"
 
 
 @pytest.mark.asyncio
@@ -225,22 +250,32 @@ async def test_get_topic_not_found():
     assert exc_info.value.topic_id == 999
 
 
-@pytest.mark.asyncio
-async def test_get_topic_keeps_catalog_when_inference_fails():
-    server = MockServer()
-    server.on("/testnet/topics", lambda r: GATEWAY_TOPICS_RESPONSE)
-    server.on(
-        "/testnet/inference/72",
-        lambda r: JSONResponse(content={"error": "nope"}, status_code=402),
-    )
-    client = make_client(server)
-    topic = await client.get_topic(72)
-    assert topic.id == 72
-    assert topic.latest_network_inference is None
+def test_network_inference_ignores_legacy_signature_fields():
+    legacy = {
+        **GATEWAY_INFERENCE_72,
+        "signature": "0xdeadbeef",
+        "evm_chain_id": "1",
+        "consumer_address": "0x1234",
+        "vector_signature": "0xabcd",
+        "vector_signature_public": "0xef01",
+        "signature_extra_data": "extra",
+    }
+    inf = NetworkInference.model_validate(legacy)
+    assert inf.topic_id == 72
+    assert inf.network_inference_normalized == "0.00006678"
+    for field in (
+        "signature",
+        "evm_chain_id",
+        "consumer_address",
+        "vector_signature",
+        "vector_signature_public",
+        "signature_extra_data",
+    ):
+        assert not hasattr(inf, field)
 
 
 @pytest.mark.asyncio
-async def test_get_network_inference_no_chain_by_default():
+async def test_get_network_inference_sends_no_query():
     server = MockServer()
     saw_query = {}
 
@@ -252,9 +287,8 @@ async def test_get_network_inference_no_chain_by_default():
     client = make_client(server)
 
     inference = await client.get_network_inference(72)
-    assert "evm_chain_id" not in saw_query["raw"]
+    assert saw_query["raw"] == ""
     assert isinstance(inference, NetworkInference)
-    assert inference.signature == "0xabc"
     assert inference.network_inference_normalized == "0.00006678"
     assert inference.network_inference == "66780000000000"
 
@@ -306,38 +340,6 @@ async def test_get_network_inference_rejects_bad_topic_id():
 
 
 @pytest.mark.asyncio
-async def test_get_network_inference_signature_format():
-    server = MockServer()
-    saw_query = {}
-
-    def handler(request: Request):
-        saw_query["raw"] = str(request.url.query)
-        return GATEWAY_INFERENCE_72
-
-    server.on("/testnet/inference/72", handler)
-    client = make_client(server)
-
-    await client.get_network_inference(72, SignatureFormat.ETHEREUM_SEPOLIA)
-    assert "evm_chain_id=11155111" in saw_query["raw"]
-
-
-@pytest.mark.asyncio
-async def test_get_network_inference_numeric_chain_id():
-    server = MockServer()
-    saw_query = {}
-
-    def handler(request: Request):
-        saw_query["raw"] = str(request.url.query)
-        return GATEWAY_INFERENCE_72
-
-    server.on("/testnet/inference/72", handler)
-    client = make_client(server)
-
-    await client.get_network_inference(72, 8453)
-    assert "evm_chain_id=8453" in saw_query["raw"]
-
-
-@pytest.mark.asyncio
 async def test_get_network_inference_maps_http_errors():
     server = MockServer()
     server.on(
@@ -348,7 +350,7 @@ async def test_get_network_inference_maps_http_errors():
     )
     client = make_client(server)
 
-    with pytest.raises(APIError) as exc_info:
+    with pytest.raises(InsufficientBalanceError) as exc_info:
         await client.get_network_inference(1)
     assert exc_info.value.status_code == 402
     assert "insufficient balance" in str(exc_info.value)
@@ -378,6 +380,392 @@ async def test_get_inference_non_json_200_raises_api_error():
     client = make_client(server)
     with pytest.raises(APIError, match="invalid JSON"):
         await client.get_network_inference(1)
+
+
+def test_error_types_share_base():
+    for cls in (InsufficientBalanceError, RateLimitError, TopicNotFoundError):
+        assert issubclass(cls, APIError)
+        assert issubclass(cls, AlloraAPIError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "headers", "expected"),
+    [
+        (401, {"error": "boom"}, {}, APIError),
+        (402, {"error": "boom"}, {}, InsufficientBalanceError),
+        (404, {"error": "boom"}, {}, APIError),
+        (404, {"error": "boom", "code": "topic_not_found"}, {}, TopicNotFoundError),
+        (429, {"error": "boom"}, {"Retry-After": "7"}, RateLimitError),
+        (500, {"error": "boom"}, {}, APIError),
+        (503, {"error": "boom"}, {}, APIError),
+    ],
+)
+async def test_status_error_mapping(status, body, headers, expected):
+    server = MockServer()
+    server.on(
+        "/testnet/historical/inference/72",
+        lambda r: JSONResponse(content=body, status_code=status, headers=headers),
+    )
+    client = make_client(server)
+    with pytest.raises(APIError) as exc_info:
+        await client.get_historical_inferences(72)
+    assert type(exc_info.value) is expected
+    assert exc_info.value.status_code == status
+    assert exc_info.value.message == "boom"
+
+
+@pytest.mark.asyncio
+async def test_404_carries_topic_id():
+    server = MockServer()
+    server.on(
+        "/testnet/inference/999999",
+        lambda r: JSONResponse(
+            content={"error": "unknown topic", "code": "topic_not_found"},
+            status_code=404,
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(TopicNotFoundError) as exc_info:
+        await client.get_network_inference(999999)
+    assert exc_info.value.topic_id == 999999
+    assert exc_info.value.message == "unknown topic"
+
+
+@pytest.mark.asyncio
+async def test_404_from_topics_list_is_plain_api_error():
+    server = MockServer()
+    server.on(
+        "/testnet/topics",
+        lambda r: JSONResponse(
+            content={"error": "invalid network", "code": "topic_not_found"},
+            status_code=404,
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(APIError) as exc_info:
+        await client.get_all_topics()
+    assert type(exc_info.value) is APIError
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected", "expected_code"),
+    [
+        ("network_not_enabled", APIError, "network_not_enabled"),
+        ("invalid_network", APIError, "invalid_network"),
+        ("network_not_supported", APIError, "network_not_supported"),
+        ("invalid_topic_id", APIError, "invalid_topic_id"),
+        ("topic_not_found", TopicNotFoundError, "topic_not_found"),
+        (None, APIError, None),
+        ("", APIError, None),
+        (7, APIError, None),
+    ],
+)
+async def test_404_code_on_topic_route(code, expected, expected_code):
+    body = {"error": "nope"} if code is None else {"error": "nope", "code": code}
+    server = MockServer()
+    for path in ("/testnet/inference/72", "/testnet/historical/inference/72"):
+        server.on(path, lambda r: JSONResponse(content=body, status_code=404))
+    client = make_client(server)
+    for call in (
+        client.get_network_inference(72),
+        client.get_historical_inferences(72),
+    ):
+        with pytest.raises(APIError) as exc_info:
+            await call
+        assert type(exc_info.value) is expected
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.code == expected_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "expected_type", "expected_code"),
+    [
+        (402, {"error": "x", "code": "insufficient_balance"}, InsufficientBalanceError, "insufficient_balance"),
+        (500, {"error": "x", "code": "internal"}, APIError, "internal"),
+        (500, {"error": "x"}, APIError, None),
+        (500, {"error": "x", "code": ""}, APIError, None),
+        (500, {"error": "x", "code": 7}, APIError, None),
+    ],
+)
+async def test_api_error_exposes_code(status, body, expected_type, expected_code):
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(content=body, status_code=status),
+    )
+    client = make_client(server)
+    with pytest.raises(APIError) as exc_info:
+        await client.get_network_inference(72)
+    assert type(exc_info.value) is expected_type
+    assert exc_info.value.code == expected_code
+
+
+def test_api_error_code_defaults_to_none():
+    assert APIError(status_code=500).code is None
+    assert TopicNotFoundError(72).code is None
+
+
+def test_topic_not_found_error_message_and_body_fallback():
+    with_id = TopicNotFoundError(72)
+    assert with_id.message == "topic not found: topic_id=72"
+    assert "topic_id=72" in str(with_id)
+
+    unscoped = TopicNotFoundError(None)
+    assert unscoped.message == "not found"
+    assert "topic_id=None" not in str(unscoped)
+
+    body_only = TopicNotFoundError(72, body='{"code":"topic_not_found"}')
+    assert body_only.message == ""
+    assert "body=" in str(body_only)
+    assert "topic_not_found" in str(body_only)
+
+    unscoped_body_only = TopicNotFoundError(None, body="raw 404")
+    assert unscoped_body_only.message == ""
+    assert str(unscoped_body_only) == "API error: status=404 body=raw 404"
+
+
+@pytest.mark.asyncio
+async def test_404_without_gateway_message_preserves_body_in_str():
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(content={"code": "topic_not_found"}, status_code=404),
+    )
+    client = make_client(server)
+    with pytest.raises(TopicNotFoundError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.message == ""
+    assert "body=" in str(exc_info.value)
+    assert "topic_not_found" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "body", "expected"),
+    [
+        ({"Retry-After": "12"}, {"retry_after": 30}, 12.0),
+        ({}, {"retry_after": 30}, 30.0),
+        ({}, {"retry_after": 2.5}, 2.5),
+        ({}, {"retry_after": "4"}, 4.0),
+        ({}, {"retry_after": -1}, None),
+        ({}, {"retry_after": True}, None),
+        ({}, {"retry_after": None}, None),
+        ({"Retry-After": "0"}, {"retry_after": 30}, 0.0),
+        ({"Retry-After": "Wed, 21 Oct 2020 07:28:00 GMT"}, {"retry_after": 30}, 0.0),
+        ({"Retry-After": "soon"}, {"retry_after": 9}, 9.0),
+        ({"Retry-After": "soon"}, {"retry_after": 0}, 0.0),
+        ({"Retry-After": "soon"}, {"retry_after": "2026-01-01T00:00:00Z"}, None),
+        ({}, {"retry_after": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
+    ],
+)
+async def test_rate_limit_retry_after_body_fallback(headers, body, expected):
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(
+            content={"error": "rate limit exceeded", **body},
+            status_code=429,
+            headers=headers,
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"Retry-After": "12"}, 12.0),
+        ({"Retry-After": "2.5"}, 2.5),
+        ({"retry-after": "0"}, 0.0),
+        ({"Retry-After": "Wed, 21 Oct 2020 07:28:00 GMT"}, 0.0),
+        ({"Retry-After": "inf"}, None),
+        ({"Retry-After": "nan"}, None),
+        ({"Retry-After": "-3"}, None),
+        ({"Retry-After": "-0"}, None),
+        ({"Retry-After": "9" * 400}, None),
+        ({}, None),
+    ],
+)
+async def test_rate_limit_retry_after(headers, expected):
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(
+            content={"error": "rate limit exceeded"},
+            status_code=429,
+            headers=headers,
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after == expected
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retry_after_http_date_future():
+    future_hdr = format_datetime(
+        datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True
+    )
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: JSONResponse(
+            content={"error": "rate limit exceeded"},
+            status_code=429,
+            headers={"Retry-After": future_hdr},
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after is not None
+    assert 50.0 <= exc_info.value.retry_after <= 65.0
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retry_after_huge_json_int_does_not_overflow():
+    raw_body = '{"error": "rate limit exceeded", "retry_after": ' + ("9" * 400) + "}"
+    server = MockServer()
+    server.on(
+        "/testnet/inference/72",
+        lambda r: PlainTextResponse(
+            content=raw_body,
+            status_code=429,
+            media_type="application/json",
+        ),
+    )
+    client = make_client(server)
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_value", ["١٠", "²"])
+async def test_rate_limit_retry_after_unicode_digits_ignored(header_value):
+    from allora_sdk.api_client import HTTPResult
+
+    class StaticFetcher:
+        async def fetch(self, method: str, url: str, headers: dict) -> HTTPResult:
+            return HTTPResult(
+                status=429,
+                body=b'{"error": "rate limit exceeded"}',
+                headers={"Retry-After": header_value},
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    client = AlloraAPIClient(
+        "forge_sk_test",
+        base_url="http://gateway.example",
+        network=Network.TESTNET,
+        fetcher=StaticFetcher(),
+    )
+    with pytest.raises(RateLimitError) as exc_info:
+        await client.get_network_inference(72)
+    assert exc_info.value.retry_after is None
+
+
+def test_parse_retry_after_edge_cases():
+    from allora_sdk.api_client.client import _parse_retry_after
+
+    now = datetime(2026, 10, 21, 7, 27, 45, tzinfo=timezone.utc)
+    assert _parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT", now=now) == 15.0
+    assert _parse_retry_after("Wed Oct 21 07:28:00 2026", now=now) == 15.0
+    assert _parse_retry_after("Wed, 21 Oct 2026 07:27:00 GMT", now=now) == 0.0
+    assert _parse_retry_after("0", now=now) == 0.0
+    assert _parse_retry_after(0, now=now) == 0.0
+    assert _parse_retry_after(10**400) is None
+    assert _parse_retry_after("1_000") is None
+    assert _parse_retry_after("١٠") is None
+    assert _parse_retry_after("nan") is None
+    assert _parse_retry_after(float("inf")) is None
+    assert _parse_retry_after(True) is None
+
+
+@pytest.mark.asyncio
+async def test_get_historical_inferences_decodes_page():
+    server = MockServer()
+    seen: dict = {}
+
+    def handler(request: Request):
+        seen["query"] = str(request.url.query)
+        seen["auth"] = request.headers.get("authorization")
+        return GATEWAY_HISTORICAL_72
+
+    server.on("/testnet/historical/inference/72", handler)
+    client = make_client(server)
+
+    page = await client.get_historical_inferences(72)
+    assert seen["query"] == ""
+    assert seen["auth"] == "Bearer forge_sk_test"
+    assert isinstance(page, HistoricalInferencesPage)
+    assert page.metadata.network == "testnet"
+    assert page.metadata.topic_id == 72
+    assert page.metadata.label_names == ["y"]
+    assert page.metadata.outlier_resistant is True
+    assert len(page.inferences) == 2
+    first = page.inferences[0]
+    assert first.nonce == 4990
+    assert first.height_tx == 5000
+    assert first.combined_value == ["0.00006678"]
+    assert first.naive_value == ["0.00006"]
+    assert first.timestamp_utc == datetime(
+        2026, 7, 14, 10, 40, 0, 123456, tzinfo=timezone.utc
+    )
+    assert page.pagination.limit == 2
+    assert page.pagination.next_cursor == "4270"
+    assert page.pagination.rows_returned == 2
+
+
+@pytest.mark.asyncio
+async def test_get_historical_inferences_sends_limit_and_cursor():
+    server = MockServer()
+    seen: dict = {}
+
+    def handler(request: Request):
+        seen["params"] = dict(request.query_params)
+        return {
+            "metadata": {"network": "testnet", "topic_id": 72, "label_names": ["y"]},
+            "inferences": [],
+            "pagination": {"limit": 50, "next_cursor": None, "rows_returned": 0},
+        }
+
+    server.on("/testnet/historical/inference/72", handler)
+    client = make_client(server)
+
+    page = await client.get_historical_inferences(72, limit=50, cursor="4270")
+    assert seen["params"] == {"limit": "50", "cursor": "4270"}
+    assert page.inferences == []
+    assert page.pagination.next_cursor is None
+
+    await client.get_historical_inferences(72, cursor="  opaque_tok== ")
+    assert seen["params"] == {"cursor": "opaque_tok=="}
+
+
+@pytest.mark.asyncio
+async def test_get_historical_inferences_rejects_bad_args():
+    server = MockServer()
+    client = make_client(server)
+    with pytest.raises(ValueError, match="non-negative int"):
+        await client.get_historical_inferences(-1)
+    for bad in (0, -5, True, "10"):
+        with pytest.raises(ValueError, match="limit must be a positive int"):
+            await client.get_historical_inferences(72, limit=bad)  # type: ignore[arg-type]
+    for bad_cursor in ("", "   ", "\t\n", 123):
+        with pytest.raises(ValueError, match="cursor must be a non-empty string"):
+            await client.get_historical_inferences(72, cursor=bad_cursor)  # type: ignore[arg-type]
+    assert server.requests == []
 
 
 @pytest.mark.asyncio
