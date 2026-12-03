@@ -13,8 +13,9 @@ FEEMARKET_DIR := $(PROTO_DEPS)/feemarket
 GOGOPROTO_DIR := $(PROTO_DEPS)/gogoproto
 GOOGLEAPIS_DIR := $(PROTO_DEPS)/googleapis
 ALLORA_CHAIN_DIR := $(PROTO_DEPS)/allora-chain
-# Pin to allora-chain origin/dev until v0.18.0 is tagged. Move to the tag before PyPI.
-ALLORA_CHAIN_REF := ff8d6ad6053a15dcebf2389f761fb7290aaf1cfe
+# Published allora-chain release. A raw commit still fetches; a tag that
+# `git fetch origin <ref>` misses is retried as `git fetch origin tag <ref>`.
+ALLORA_CHAIN_REF := v0.18.0
 ALLORA_CHAIN_REF_STAMP := $(ALLORA_CHAIN_DIR)/.ref.$(ALLORA_CHAIN_REF)
 
 ALLORA_PROTOS_DIR := ./src/allora_sdk/rpc_client/protos
@@ -77,7 +78,9 @@ $(ALLORA_CHAIN_REF_STAMP):
 	mkdir -p "$(ALLORA_CHAIN_DIR)"
 	git -C "$(ALLORA_CHAIN_DIR)" init
 	git -C "$(ALLORA_CHAIN_DIR)" remote add origin https://github.com/allora-network/allora-chain
-	git -C "$(ALLORA_CHAIN_DIR)" fetch --depth 1 origin "$(ALLORA_CHAIN_REF)"
+	if ! git -C "$(ALLORA_CHAIN_DIR)" fetch --depth 1 origin "$(ALLORA_CHAIN_REF)"; then \
+	  git -C "$(ALLORA_CHAIN_DIR)" fetch --depth 1 origin tag "$(ALLORA_CHAIN_REF)"; \
+	fi
 	git -C "$(ALLORA_CHAIN_DIR)" checkout --detach FETCH_HEAD
 	rm -f "$(ALLORA_CHAIN_DIR)"/.ref.*
 	touch "$@"
