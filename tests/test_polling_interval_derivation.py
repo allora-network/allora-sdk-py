@@ -128,9 +128,9 @@ def test_factories_actually_forward_block_duration(factory, param):
 
 
 @pytest.mark.parametrize("factory", ["inferer", "reputer", "forecaster"])
-def test_block_duration_is_last_so_positional_callers_are_unaffected(factory):
+def test_newest_factory_params_are_last_so_positional_callers_are_unaffected(factory):
     """Inserting a parameter mid-signature silently rebinds existing positional
-    arguments. Adding it last keeps callers working."""
+    arguments. Adding new knobs last keeps callers working."""
     import inspect
     from allora_sdk.worker.worker import AlloraWorker
 
@@ -138,8 +138,13 @@ def test_block_duration_is_last_so_positional_callers_are_unaffected(factory):
         n for n, prm in inspect.signature(getattr(AlloraWorker, factory)).parameters.items()
         if prm.kind is prm.POSITIONAL_OR_KEYWORD
     ]
-    assert names[-2:] == ["block_duration_secs", "submit_hold_timeout_secs"], (
-        f"{factory} ends with {names[-2:]}; a mid-signature insertion rebinds positional callers"
+    assert names[-4:] == [
+        "block_duration_secs",
+        "submit_hold_timeout_secs",
+        "max_retries",
+        "shared_sequence",
+    ], (
+        f"{factory} ends with {names[-4:]}; a mid-signature insertion rebinds positional callers"
     )
 
 
