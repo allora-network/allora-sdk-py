@@ -162,6 +162,7 @@ class TestWorkerSubmitLock:
 
         mock_client = MagicMock()
         mock_client.tx_manager = MagicMock()
+        mock_client.tx_manager.shared_sequence = None
         mock_client.raise_for_chain_id_mismatch = AsyncMock(return_value="allora-testnet-1")
         mock_client.emissions = MagicMock()
         mock_client.emissions.query = MagicMock()
@@ -183,12 +184,14 @@ class TestWorkerSubmitLock:
         mock_client.events.subscribe_new_block_events_typed = AsyncMock(return_value="sub-id")
         mock_client.events.unsubscribe = AsyncMock()
 
+        lock = asyncio.Lock()
         worker = AlloraWorker(
             use_case=mock_use_case,
             client=mock_client,
             address="allo1test",
             topic_id=92,
             polling_interval=999,
+            lock=lock,
             shared_sequence=shared,
         )
         worker._initialized = True
