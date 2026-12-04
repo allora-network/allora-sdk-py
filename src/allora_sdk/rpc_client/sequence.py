@@ -6,8 +6,15 @@ re-queries chain sequence; if the indexer has not yet seen the prior broadcast,
 it reuses the just-consumed sequence and hits ``AccountSequenceMismatchError``.
 
 ``SharedAccountSequence`` keeps an in-process lower bound on the next sequence
-to use. It must only be read or written while holding the shared submit lock,
-and only ``TxManager`` should update it from confirmed ``used_sequence`` values.
+to use. Cosmos account sequences must be exact consecutive integers, so the
+hint is ``max(chain, last_consumed + 1)``.
+
+Contract:
+- Only read or write while holding the shared submit lock.
+- Advance only when a tx is confirmed with code 0 (ante failures discard the
+  sequence increment and must not raise the hint).
+- Reset on account-sequence mismatch so a wedged high hint can recover.
+- Bind to one wallet address; do not share across wallets.
 """
 
 from __future__ import annotations
@@ -16,14 +23,29 @@ from __future__ import annotations
 class SharedAccountSequence:
     """Next-sequence hint shared by TxManagers on one wallet under the submit lock."""
 
-    __slots__ = ("_next",)
+    __slots__ = ("_next", "_address")
 
     def __init__(self) -> None:
         self._next: int | None = None
+        self._address: str | None = None
 
     @property
     def next_sequence(self) -> int | None:
         return self._next
+
+    @property
+    def address(self) -> str | None:
+        return self._address
+
+    def bind(self, address: str) -> None:
+        """Pin this hint to a wallet address; refuse cross-wallet reuse."""
+        if self._address is None:
+            self._address = address
+            return
+        if self._address != address:
+            raise ValueError(
+                f"SharedAccountSequence is bound to {self._address}, cannot use with {address}"
+            )
 
     def next_base(self, chain_sequence: int) -> int:
         """First sequence to use: max(chain query, local hint)."""
@@ -32,7 +54,7 @@ class SharedAccountSequence:
         return max(chain_sequence, self._next)
 
     def observe_consumed(self, sequence: int) -> None:
-        """Record that ``sequence`` was consumed on chain (confirmed inclusion)."""
+        """Record that ``sequence`` was consumed on chain (code-0 inclusion)."""
         candidate = sequence + 1
         self._next = candidate if self._next is None else max(self._next, candidate)
 

@@ -108,10 +108,10 @@ def resolve_tx_settings_from_env(
     fee_granter: Optional[str] = None,
     max_fees: Optional[int] = None,
     account_sequence_retry_delay: Optional[float] = None,
-    max_retries: Optional[int] = None,
     gas_adjustment: Optional[float] = None,
     base_gas: Optional[int] = None,
     simulate_gas_from_start: Optional[bool] = None,
+    max_retries: Optional[int] = None,
 ) -> dict[str, Any]:
     """Fill any unset tx setting from the environment.
 
@@ -119,6 +119,10 @@ def resolve_tx_settings_from_env(
     which sets FEE_GRANTER (or any other knob) in the environment gets it
     honoured no matter which entry point built the client. Explicit arguments
     always win; only None is looked up.
+
+    For retries: ``ALLORA_MAX_RETRIES`` wins over unprefixed ``MAX_RETRIES`` when
+    both are set (the namespaced form is less likely to collide with other
+    components in the same container).
     """
     if fee_granter is None:
         # Blank is unset, matching _env_number/_env_bool: a k8s manifest that
@@ -129,26 +133,25 @@ def resolve_tx_settings_from_env(
         max_fees = _env_number("MAX_FEES", int)
     if account_sequence_retry_delay is None:
         account_sequence_retry_delay = _env_number("ACCOUNT_SEQUENCE_RETRY_DELAY", float)
-    if max_retries is None:
-        # Prefer unprefixed MAX_RETRIES; ALLORA_MAX_RETRIES is an accepted alias
-        # used by hosting/Flux overlays.
-        max_retries = _env_number("MAX_RETRIES", int)
-        if max_retries is None:
-            max_retries = _env_number("ALLORA_MAX_RETRIES", int)
     if gas_adjustment is None:
         gas_adjustment = _env_number("GAS_ADJUSTMENT", float)
     if base_gas is None:
         base_gas = _env_number("BASE_GAS", int)
     if simulate_gas_from_start is None:
         simulate_gas_from_start = _env_bool("SIMULATE_GAS_FROM_START")
+    if max_retries is None:
+        # Namespaced ALLORA_MAX_RETRIES takes precedence over generic MAX_RETRIES.
+        max_retries = _env_number("ALLORA_MAX_RETRIES", int)
+        if max_retries is None:
+            max_retries = _env_number("MAX_RETRIES", int)
     return {
         "fee_granter": fee_granter,
         "max_fees": max_fees,
         "account_sequence_retry_delay": account_sequence_retry_delay,
-        "max_retries": max_retries,
         "gas_adjustment": gas_adjustment,
         "base_gas": base_gas,
         "simulate_gas_from_start": simulate_gas_from_start,
+        "max_retries": max_retries,
     }
 
 
@@ -171,10 +174,10 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
-        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
+        max_retries: Optional[int] = None,
     ):
         """
         Initialize the Allora blockchain client.
@@ -190,14 +193,14 @@ class AlloraRPCClient:
                 a computed fee above this raises MaxFeesExceededError instead of submitting.
             account_sequence_retry_delay: Optional delay in seconds before retrying after an
                 account sequence mismatch.
-            max_retries: Optional default TxManager retry budget for ASM / out-of-gas /
-                insufficient fees (defaults to 2 when unset).
             gas_adjustment: Safety multiplier applied to gas estimates (default 1.2).
             base_gas: Fixed gas limit used instead of the per-message-type defaults when
                 gas cannot be (or is not) simulated. gas_adjustment is applied on top of it,
                 so base_gas=500000 with the default 1.2 adjustment yields gasWanted 600000.
             simulate_gas_from_start: Simulate gas before the first submission attempt (default True);
                 set False to start from base_gas / defaults and only rely on retry adjustments.
+            max_retries: Optional default TxManager retry budget for ASM / out-of-gas /
+                insufficient fees (defaults to 2 when unset).
         """
         if debug:
             logging.basicConfig(level=logging.DEBUG)
@@ -254,11 +257,11 @@ class AlloraRPCClient:
                 fee_granter=fee_granter,
                 max_fees=max_fees,
                 account_sequence_retry_delay=account_sequence_retry_delay,
-                max_retries=max_retries,
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
                 tendermint_client=tendermint_query,
+                max_retries=max_retries,
             )
 
         self.auth       = AuthClient(query_client=auth_query, tx_manager=self.tx_manager)
@@ -353,10 +356,10 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
-        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
+        max_retries: Optional[int] = None,
     ) -> 'AlloraRPCClient':
         """Create client for testnet."""
         return cls(
@@ -366,10 +369,10 @@ class AlloraRPCClient:
             fee_granter=fee_granter,
             max_fees=max_fees,
             account_sequence_retry_delay=account_sequence_retry_delay,
-            max_retries=max_retries,
             gas_adjustment=gas_adjustment,
             base_gas=base_gas,
             simulate_gas_from_start=simulate_gas_from_start,
+            max_retries=max_retries,
         )
 
 
@@ -382,10 +385,10 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
-        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
+        max_retries: Optional[int] = None,
     ) -> 'AlloraRPCClient':
         """Create client for mainnet."""
         return cls(
@@ -395,10 +398,10 @@ class AlloraRPCClient:
             fee_granter=fee_granter,
             max_fees=max_fees,
             account_sequence_retry_delay=account_sequence_retry_delay,
-            max_retries=max_retries,
             gas_adjustment=gas_adjustment,
             base_gas=base_gas,
             simulate_gas_from_start=simulate_gas_from_start,
+            max_retries=max_retries,
         )
 
     @classmethod
@@ -410,10 +413,10 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
-        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
+        max_retries: Optional[int] = None,
     ) -> 'AlloraRPCClient':
         """Create client for local development."""
         return cls(
@@ -423,10 +426,10 @@ class AlloraRPCClient:
             fee_granter=fee_granter,
             max_fees=max_fees,
             account_sequence_retry_delay=account_sequence_retry_delay,
-            max_retries=max_retries,
             gas_adjustment=gas_adjustment,
             base_gas=base_gas,
             simulate_gas_from_start=simulate_gas_from_start,
+            max_retries=max_retries,
         )
 
     @classmethod
@@ -438,10 +441,10 @@ class AlloraRPCClient:
         fee_granter: Optional[str] = None,
         max_fees: Optional[int] = None,
         account_sequence_retry_delay: Optional[float] = None,
-        max_retries: Optional[int] = None,
         gas_adjustment: Optional[float] = None,
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
+        max_retries: Optional[int] = None,
     ) -> 'AlloraRPCClient':
         """Create client using environment variables."""
         if network is None:
@@ -456,9 +459,9 @@ class AlloraRPCClient:
                 fee_granter=fee_granter,
                 max_fees=max_fees,
                 account_sequence_retry_delay=account_sequence_retry_delay,
-                max_retries=max_retries,
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
+                max_retries=max_retries,
             ),
         )
