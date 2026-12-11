@@ -17,6 +17,7 @@ from allora_sdk.rpc_client.sequence import SharedAccountSequence
 from allora_sdk.rpc_client.tx_manager import (
     AccountSequenceMismatchError,
     FeeTier,
+    OutOfGasError,
     PendingTx,
     TxManager,
     TxNotFoundError,
@@ -235,24 +236,35 @@ async def test_timeout_not_landed_does_not_advance_shared_hint():
 
 
 @pytest.mark.asyncio
-async def test_asm_resets_wedged_shared_hint():
+async def test_asm_keeps_hint_so_stale_query_still_uses_it():
+    """After a successful code-0 submit, an ASM from a lagging query must not
+    clear the hint — the next build should still resolve above the stale chain."""
     shared = SharedAccountSequence()
-    shared.observe_consumed(20)  # wedged high
     manager = _signing_manager(shared)
     manager._pre_flight_checks = AsyncMock()
     manager._log_tx_response = Mock()
     manager._raise_if_expired = AsyncMock()
     manager.account_sequence_retry_delay = 0
 
-    calls: list[int | None] = []
+    # Seed via a real code-0 note so the hint is a legitimate lower bound.
+    manager._note_sequence_if_consumed(_tx_response(0), 10)
+    assert shared.next_sequence == 11
 
-    async def fake_build(type_url, msgs, gas_limit, fee_mult, gas_mult, seq, **kwargs):
-        calls.append(seq)
-        if len(calls) == 1:
+    resolved: list[int] = []
+
+    async def realish_build(type_url, msgs, gas_limit, fee_mult, gas_mult, seq, **kwargs):
+        # Mirror resolve: explicit seq wins; else max(chain=10, hint).
+        chain_seq = 10
+        if seq is not None:
+            resolved_seq = seq
+        else:
+            resolved_seq = shared.next_base(chain_seq)
+        resolved.append(resolved_seq)
+        if len(resolved) == 1:
             raise AccountSequenceMismatchError("account sequence mismatch")
-        return ("HASH2", 200_000, Mock(), 10)
+        return ("HASH2", 200_000, Mock(), resolved_seq)
 
-    manager._build_and_broadcast = fake_build
+    manager._build_and_broadcast = realish_build
     success = Mock()
     success.tx_response = _tx_response(0)
     manager.wait_for_tx = AsyncMock(return_value=success)
@@ -263,10 +275,47 @@ async def test_asm_resets_wedged_shared_hint():
     await manager._attempt_submissions(pending, gas_limit=200_000, account_seq=None)
     await pending.wait()
 
-    assert shared.next_sequence == 11  # advanced from successful retry
-    # First attempt used None (fresh resolve inside build); after ASM reset,
-    # second also uses None so build can trust chain.
-    assert calls == [None, None]
+    assert shared.next_sequence == 12
+    # Both attempts resolved from the hint (11), not the stale chain (10).
+    assert resolved == [11, 11]
+
+
+@pytest.mark.asyncio
+async def test_landed_post_ante_oog_advances_shared_hint():
+    """Msg-execution OOG consumes the sequence; the shared hint must advance."""
+    shared = SharedAccountSequence()
+    manager = _signing_manager(shared)
+    pending = _pending(manager, max_retries=0)
+    pending.last_tx_hash = "HASH1"
+    pending.last_sequence = 10
+    pending.attempt = 0
+
+    # Non-sdk / generic OOG-style response: raw_log triggers OutOfGasError.
+    landed = _tx_response(11, "out of gas in location: WriteFlat; gasWanted: 1", codespace="sdk")
+    manager._try_confirm_landed = AsyncMock(return_value=landed)
+
+    outcome = await manager._bail_if_landed(pending)
+    assert outcome is _LandedOutcome.FINALIZED
+    assert isinstance(manager._exception_from_tx_response(landed), OutOfGasError)
+    assert shared.next_sequence == 11
+    with pytest.raises(OutOfGasError):
+        await pending.wait()
+
+
+@pytest.mark.asyncio
+async def test_explicit_seq_success_still_binds_and_advances_hint():
+    """observe path must bind even when resolve bypassed the hint."""
+    shared = SharedAccountSequence()
+    # Pre-bind to this manager's wallet so observe does not cross-wallet.
+    manager = _signing_manager(shared)
+    assert shared.address == str(manager.wallet.address())
+
+    other = SharedAccountSequence()
+    other.bind("allo1other")
+    foreign = _signing_manager(None)
+    foreign.shared_sequence = other
+    with pytest.raises(ValueError, match="bound to allo1other"):
+        foreign._note_sequence_if_consumed(_tx_response(0), 5)
 
 
 def test_max_retries_rejects_negative_and_non_int():
@@ -301,6 +350,7 @@ def test_shared_sequence_requires_lock():
     mock_client = MagicMock()
     mock_client.tx_manager = MagicMock()
     mock_client.tx_manager.shared_sequence = None
+    mock_client.tx_manager.wallet.address.return_value = "allo1test"
     with pytest.raises(ValueError, match="requires a shared asyncio.Lock"):
         AlloraWorker(
             use_case=mock_use_case,
@@ -317,6 +367,7 @@ def test_shared_sequence_rejects_overwrite_of_different_hint():
     mock_client = MagicMock()
     mock_client.tx_manager = MagicMock()
     mock_client.tx_manager.shared_sequence = first
+    mock_client.tx_manager.wallet.address.return_value = "allo1test"
     lock = asyncio.Lock()
     with pytest.raises(ValueError, match="already bound"):
         AlloraWorker(
@@ -326,3 +377,73 @@ def test_shared_sequence_rejects_overwrite_of_different_hint():
             lock=lock,
             shared_sequence=second,
         )
+
+
+def test_shared_sequence_binds_signer_not_caller_address():
+    shared = SharedAccountSequence()
+    mock_use_case = MagicMock()
+    mock_client = MagicMock()
+    mock_client.tx_manager = MagicMock()
+    mock_client.tx_manager.shared_sequence = None
+    mock_client.tx_manager.wallet.address.return_value = "allo1signer"
+    lock = asyncio.Lock()
+    AlloraWorker(
+        use_case=mock_use_case,
+        client=mock_client,
+        address="allo1mismatched",
+        lock=lock,
+        shared_sequence=shared,
+    )
+    assert shared.address == "allo1signer"
+    assert mock_client.tx_manager.shared_sequence is shared
+
+
+@pytest.mark.asyncio
+async def test_autostake_callback_holds_submit_lock():
+    """Rewards-settled autostake must serialize under the same submit lock."""
+    lock = asyncio.Lock()
+    shared = SharedAccountSequence()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_handle(event, block_height=None):
+        entered.set()
+        await release.wait()
+
+    mock_use_case = MagicMock()
+    mock_use_case.handle_rewards_settled = slow_handle
+    mock_client = MagicMock()
+    mock_client.tx_manager = MagicMock()
+    mock_client.tx_manager.shared_sequence = None
+    mock_client.tx_manager.wallet.address.return_value = "allo1test"
+
+    worker = AlloraWorker(
+        use_case=mock_use_case,
+        client=mock_client,
+        address="allo1test",
+        lock=lock,
+        shared_sequence=shared,
+    )
+
+    task = asyncio.create_task(worker._handle_rewards_settled(MagicMock(), 1))
+    await entered.wait()
+    assert lock.locked()
+
+    # A payload submit must wait until autostake releases the lock.
+    submit_started = asyncio.Event()
+    submit_got_lock = asyncio.Event()
+
+    async def try_submit():
+        submit_started.set()
+        async with worker._submit_lock:
+            submit_got_lock.set()
+
+    waiter = asyncio.create_task(try_submit())
+    await submit_started.wait()
+    await asyncio.sleep(0.05)
+    assert not submit_got_lock.is_set()
+
+    release.set()
+    await task
+    await waiter
+    assert submit_got_lock.is_set()

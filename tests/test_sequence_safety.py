@@ -163,6 +163,7 @@ class TestWorkerSubmitLock:
         mock_client = MagicMock()
         mock_client.tx_manager = MagicMock()
         mock_client.tx_manager.shared_sequence = None
+        mock_client.tx_manager.wallet.address.return_value = "allo1test"
         mock_client.raise_for_chain_id_mismatch = AsyncMock(return_value="allora-testnet-1")
         mock_client.emissions = MagicMock()
         mock_client.emissions.query = MagicMock()

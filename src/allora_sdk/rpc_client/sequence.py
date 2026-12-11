@@ -11,10 +11,12 @@ hint is ``max(chain, last_consumed + 1)``.
 
 Contract:
 - Only read or write while holding the shared submit lock.
-- Advance only when a tx is confirmed with code 0 (ante failures discard the
-  sequence increment and must not raise the hint).
-- Reset on account-sequence mismatch so a wedged high hint can recover.
-- Bind to one wallet address; do not share across wallets.
+- Advance only when the sequence was actually consumed (code 0, or a landed
+  post-ante failure). Known ante failures (sdk 13/30/32, fees, timeout height)
+  must not raise the hint.
+- Bind to one wallet address at attach time; do not share across wallets.
+- Do not clear the hint on ASM: with consumption-gated advances the hint is a
+  correct lower bound, and resetting it undoes the lagging-indexer benefit.
 """
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ class SharedAccountSequence:
         return max(chain_sequence, self._next)
 
     def observe_consumed(self, sequence: int) -> None:
-        """Record that ``sequence`` was consumed on chain (code-0 inclusion)."""
+        """Record that ``sequence`` was consumed on chain."""
         candidate = sequence + 1
         self._next = candidate if self._next is None else max(self._next, candidate)
 

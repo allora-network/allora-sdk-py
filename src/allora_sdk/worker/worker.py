@@ -475,7 +475,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 raise ValueError(
                     "client.tx_manager is already bound to a different shared_sequence"
                 )
-            shared_sequence.bind(address)
+            # Bind to the signer, not the caller-supplied address string.
+            shared_sequence.bind(str(tx_manager.wallet.address()))
             tx_manager.shared_sequence = shared_sequence
 
         self._initialized = False
@@ -1152,7 +1153,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             id = await self.client.events.subscribe_new_block_events_typed(
                 EventRewardsSettled,
                 [EventAttributeCondition("topic_id", "=", f'"{str(self.topic_id)}"')],
-                self.use_case.handle_rewards_settled,
+                self._handle_rewards_settled,
             )
             self._subscription_ids.append(id)
             logger.info(
@@ -1219,6 +1220,15 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         except Exception as e:
             logger.error(f"Error handling event: {e}")
 
+    async def _handle_rewards_settled(self, event: EventRewardsSettled, block_height: int | None = None) -> None:
+        """Serialize autostake submits with payload submits under the shared lock.
+
+        Autostake txs go through the same TxManager / shared_sequence as window
+        submissions; without the lock they can resolve and advance the hint
+        concurrently with a lock-held payload cycle.
+        """
+        async with self._submit_lock:
+            await self.use_case.handle_rewards_settled(event, block_height)
 
     async def _maybe_submit(self, ctx: Context, nonce: Optional[int] = None):
         await self._ensure_initialized()

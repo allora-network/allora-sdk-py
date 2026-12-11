@@ -340,8 +340,10 @@ class TxManager:
         # it (e.g. ALLORA_MAX_RETRIES=8) for multi-topic same-wallet ASM noise.
         self.default_max_retries = 2 if max_retries is None else max_retries
         # Optional in-process next-seq hint shared across TxManagers on one wallet.
-        # Advance only on code-0 inclusion; reset on ASM so a high hint can recover.
+        # Advance when the sequence was consumed (code 0 or post-ante failure).
         self.shared_sequence = shared_sequence
+        if shared_sequence is not None:
+            shared_sequence.bind(str(wallet.address()))
         self.config = config
         self.query_interval_secs = query_interval_secs
         self.query_timeout_secs = query_timeout_secs
@@ -699,9 +701,9 @@ class TxManager:
                 assert resp.tx_response is not None
                 self._log_tx_response(resp.tx_response)
                 next_account_seq = used_sequence + 1
-                # Shared hint advances only on code 0. Ante failures (ASM, fees,
-                # timeout height) discard IncrementSequenceDecorator writes.
-                self._note_sequence_consumed_if_success(resp.tx_response, used_sequence)
+                # Shared hint advances when the sequence was consumed. Ante
+                # failures (ASM, fees, timeout height) discard those writes.
+                self._note_sequence_if_consumed(resp.tx_response, used_sequence)
                 self._raise_for_status(resp.tx_response)
 
                 logger.debug(f"✅ Transaction included in block!")
@@ -759,8 +761,9 @@ class TxManager:
                 if await self._bail_if_landed(pending) is _LandedOutcome.FINALIZED:
                     return
 
-                # Drop a wedged high hint so the next attempt trusts chain_seq.
-                self._reset_shared_sequence()
+                # Do not clear the shared hint here. Consumption-gated advances
+                # keep it a correct lower bound; resetting would throw away the
+                # lagging-indexer benefit this PR exists for.
 
                 if pending._same_seq_rebroadcast:
                     # This attempt was a deliberate same-sequence idempotency
@@ -935,17 +938,36 @@ class TxManager:
         pending._set_exception(TxTimeoutError("Transaction failed after maximum retries"))
 
 
-    def _note_sequence_consumed_if_success(self, tx_response, sequence: Optional[int]) -> None:
-        """Advance the shared hint only when inclusion consumed the sequence (code 0)."""
+    # Ante failures discard IncrementSequenceDecorator writes. Everything else
+    # that lands (code 0 or post-ante msg failure, including execution OOG) has
+    # consumed the sequence.
+    _ANTE_NON_CONSUMING_ERRORS = (
+        AccountSequenceMismatchError,
+        InsufficientFeesError,
+        TxExpiredError,
+    )
+    _ANTE_NON_CONSUMING_SDK_CODES = frozenset({13, 30, 32})
+
+    def _sequence_was_consumed(self, tx_response) -> bool:
+        """True when a landed tx's sequence was committed on chain."""
+        code = getattr(tx_response, "code", None)
+        if code == 0:
+            return True
+        err = self._exception_from_tx_response(tx_response)
+        if isinstance(err, self._ANTE_NON_CONSUMING_ERRORS):
+            return False
+        codespace = getattr(tx_response, "codespace", "") or ""
+        if codespace == "sdk" and code in self._ANTE_NON_CONSUMING_SDK_CODES:
+            return False
+        return True
+
+    def _note_sequence_if_consumed(self, tx_response, sequence: Optional[int]) -> None:
+        """Advance the shared hint when inclusion consumed the sequence."""
         if sequence is None or self.shared_sequence is None:
             return
-        if getattr(tx_response, "code", None) == 0:
+        self.shared_sequence.bind(str(self.wallet.address()))
+        if self._sequence_was_consumed(tx_response):
             self.shared_sequence.observe_consumed(sequence)
-
-    def _reset_shared_sequence(self) -> None:
-        """Clear the shared hint so the next resolve trusts the chain query."""
-        if self.shared_sequence is not None:
-            self.shared_sequence.reset()
 
     async def _build_and_broadcast(
         self,
@@ -989,7 +1011,6 @@ class TxManager:
         if account_seq is not None:
             resolved_seq = account_seq
         elif self.shared_sequence is not None:
-            self.shared_sequence.bind(str(self.wallet.address()))
             resolved_seq = self.shared_sequence.next_base(chain_seq)
             if resolved_seq != chain_seq:
                 logger.debug(
@@ -1157,7 +1178,7 @@ class TxManager:
         - RETRY_NEW_SEQUENCE: it landed with a *retryable* failure (out-of-gas /
           sequence mismatch / insufficient fees) and retries remain. The caller
           retries with a FRESH sequence. Ante failures do not consume the
-          sequence; only code 0 advances the shared hint.
+          sequence; post-ante failures and code 0 do (shared hint advances).
         - NOT_LANDED: no last hash, not landed, or the re-query failed — the
           caller falls through to its normal retry path.
 
@@ -1171,7 +1192,7 @@ class TxManager:
             return _LandedOutcome.NOT_LANDED
         err = self._exception_from_tx_response(landed_resp)
         if pending.last_sequence is not None:
-            self._note_sequence_consumed_if_success(landed_resp, pending.last_sequence)
+            self._note_sequence_if_consumed(landed_resp, pending.last_sequence)
         if (
             isinstance(err, _RETRYABLE_TX_ERRORS)
             and pending.attempt < pending.max_retries
