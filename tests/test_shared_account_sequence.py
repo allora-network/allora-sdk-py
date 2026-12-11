@@ -123,6 +123,23 @@ def _acc_seq_events(address: str, sequence: int) -> list:
     ]
 
 
+def _acc_seq_events_bytes(address: str, sequence: int) -> list:
+    """Real GetTx wire shape: EventAttribute key/value are proto bytes."""
+    from cosmpy.protos.tendermint.abci.types_pb2 import Event, EventAttribute
+
+    return [
+        Event(
+            type="tx",
+            attributes=[
+                EventAttribute(
+                    key=b"acc_seq",
+                    value=f"{address}/{sequence}".encode(),
+                )
+            ],
+        )
+    ]
+
+
 def _seq_from_tx_bytes(tx_bytes: bytes) -> int:
     from cosmpy.protos.cosmos.tx.v1beta1.tx_pb2 import AuthInfo, TxRaw
 
@@ -541,3 +558,182 @@ async def test_autostake_callback_holds_submit_lock():
     await task
     await waiter
     assert submit_got_lock.is_set()
+
+
+@pytest.mark.asyncio
+async def test_landed_bytes_acc_seq_advances_shared_hint():
+    """Cosmpy GetTx events carry bytes key/value; decode must still match."""
+    shared = SharedAccountSequence()
+    manager = _signing_manager(shared)
+    addr = str(manager.wallet.address())
+    pending = _pending(manager, max_retries=0)
+    pending.last_tx_hash = "HASH1"
+    pending.last_sequence = 10
+    pending.attempt = 0
+
+    landed = _tx_response(
+        11,
+        "out of gas",
+        codespace="sdk",
+        events=_acc_seq_events_bytes(addr, 10),
+    )
+    manager._try_confirm_landed = AsyncMock(return_value=landed)
+
+    outcome = await manager._bail_if_landed(pending)
+    assert outcome is _LandedOutcome.FINALIZED
+    assert shared.next_sequence == 11
+    with pytest.raises(OutOfGasError):
+        await pending.wait()
+
+
+@pytest.mark.asyncio
+async def test_landed_acc_seq_for_other_address_does_not_advance():
+    shared = SharedAccountSequence()
+    manager = _signing_manager(shared)
+    pending = _pending(manager, max_retries=0)
+    pending.last_tx_hash = "HASH1"
+    pending.last_sequence = 10
+    pending.attempt = 0
+
+    landed = _tx_response(
+        11,
+        "out of gas",
+        codespace="sdk",
+        events=_acc_seq_events_bytes("allo1other", 10),
+    )
+    manager._try_confirm_landed = AsyncMock(return_value=landed)
+
+    outcome = await manager._bail_if_landed(pending)
+    assert outcome is _LandedOutcome.FINALIZED
+    assert shared.next_sequence is None
+    with pytest.raises(OutOfGasError):
+        await pending.wait()
+
+
+@pytest.mark.asyncio
+async def test_landed_acc_seq_for_different_sequence_does_not_advance():
+    shared = SharedAccountSequence()
+    manager = _signing_manager(shared)
+    addr = str(manager.wallet.address())
+    pending = _pending(manager, max_retries=0)
+    pending.last_tx_hash = "HASH1"
+    pending.last_sequence = 10
+    pending.attempt = 0
+
+    landed = _tx_response(
+        11,
+        "out of gas",
+        codespace="sdk",
+        events=_acc_seq_events_bytes(addr, 99),
+    )
+    manager._try_confirm_landed = AsyncMock(return_value=landed)
+
+    outcome = await manager._bail_if_landed(pending)
+    assert outcome is _LandedOutcome.FINALIZED
+    assert shared.next_sequence is None
+    with pytest.raises(OutOfGasError):
+        await pending.wait()
+
+
+def _autostake_worker(**kwargs):
+    mock_use_case = MagicMock()
+    mock_use_case.autostake = object()
+    mock_client = MagicMock()
+    mock_client.tx_manager = MagicMock()
+    mock_client.tx_manager.shared_sequence = None
+    mock_client.tx_manager.wallet.address.return_value = "allo1test"
+    defaults = dict(
+        use_case=mock_use_case,
+        client=mock_client,
+        address="allo1test",
+        topic_id=69,
+    )
+    defaults.update(kwargs)
+    worker = AlloraWorker(**defaults)
+    return worker, mock_use_case
+
+
+def _rewards_event(*, topic_id=69, addresses=None, rewards=None):
+    event = MagicMock()
+    event.topic_id = topic_id
+    event.addresses = addresses if addresses is not None else ["allo1test"]
+    event.rewards = rewards if rewards is not None else ["1000000"]
+    return event
+
+
+@pytest.mark.asyncio
+async def test_autostake_without_shared_sequence_skips_lock():
+    worker, use_case = _autostake_worker()
+    use_case.handle_rewards_settled = AsyncMock()
+    # Poison the lock: if the handler took it, this would hang / fail.
+    await worker._submit_lock.acquire()
+    try:
+        await asyncio.wait_for(
+            worker._handle_rewards_settled(_rewards_event(), 1),
+            timeout=1.0,
+        )
+    finally:
+        worker._submit_lock.release()
+    use_case.handle_rewards_settled.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(_rewards_event(topic_id=70), id="topic_mismatch"),
+        pytest.param(_rewards_event(addresses=["allo1other"]), id="missing_address"),
+        pytest.param(_rewards_event(rewards=["0"]), id="zero_reward"),
+    ],
+)
+async def test_autostake_pre_lock_filters_return_early(event):
+    lock = asyncio.Lock()
+    shared = SharedAccountSequence()
+    worker, use_case = _autostake_worker(lock=lock, shared_sequence=shared)
+    use_case.handle_rewards_settled = AsyncMock()
+
+    await worker._handle_rewards_settled(event, 1)
+    use_case.handle_rewards_settled.assert_not_awaited()
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_autostake_hold_timeout_is_swallowed_and_releases_lock(caplog):
+    lock = asyncio.Lock()
+    shared = SharedAccountSequence()
+
+    async def slow_handle(event, block_height=None):
+        await asyncio.sleep(1.0)
+
+    worker, use_case = _autostake_worker(
+        lock=lock,
+        shared_sequence=shared,
+        submit_hold_timeout_secs=0.05,
+    )
+    use_case.handle_rewards_settled = slow_handle
+
+    with caplog.at_level("ERROR"):
+        await worker._handle_rewards_settled(_rewards_event(), 1)
+
+    assert not lock.locked()
+    assert any("Autostake" in r.message and "abandoned" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_autostake_inner_timeout_error_still_propagates():
+    lock = asyncio.Lock()
+    shared = SharedAccountSequence()
+
+    async def boom(event, block_height=None):
+        raise asyncio.TimeoutError("grpc deadline")
+
+    worker, use_case = _autostake_worker(
+        lock=lock,
+        shared_sequence=shared,
+        submit_hold_timeout_secs=30.0,
+    )
+    use_case.handle_rewards_settled = boom
+
+    with pytest.raises(asyncio.TimeoutError, match="grpc deadline"):
+        await worker._handle_rewards_settled(_rewards_event(), 1)
+    assert not lock.locked()
