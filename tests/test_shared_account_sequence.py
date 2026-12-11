@@ -19,6 +19,8 @@ from allora_sdk.rpc_client.tx_manager import (
     FeeTier,
     OutOfGasError,
     PendingTx,
+    TxError,
+    TxExpiredError,
     TxManager,
     TxNotFoundError,
     TxTimeoutError,
@@ -258,7 +260,7 @@ async def test_bail_landed_sdk30_does_not_advance_shared_hint():
     outcome = await manager._bail_if_landed(pending)
     assert outcome is _LandedOutcome.FINALIZED
     assert shared.next_sequence == 10  # unchanged
-    with pytest.raises(Exception):
+    with pytest.raises(TxExpiredError):
         await pending.wait()
 
 
@@ -376,7 +378,7 @@ async def test_landed_sdk5_without_acc_seq_does_not_advance_shared_hint():
     outcome = await manager._bail_if_landed(pending)
     assert outcome is _LandedOutcome.FINALIZED
     assert shared.next_sequence is None
-    with pytest.raises(Exception):
+    with pytest.raises(TxError):
         await pending.wait()
 
 
@@ -402,13 +404,13 @@ async def test_landed_sdk5_with_acc_seq_advances_shared_hint():
     outcome = await manager._bail_if_landed(pending)
     assert outcome is _LandedOutcome.FINALIZED
     assert shared.next_sequence == 11
-    with pytest.raises(Exception):
+    with pytest.raises(TxError):
         await pending.wait()
 
 
 @pytest.mark.asyncio
-async def test_explicit_seq_success_still_binds_and_advances_hint():
-    """observe path must bind even when resolve bypassed the hint."""
+async def test_note_sequence_rejects_cross_wallet_hint():
+    """observe path must refuse a hint already bound to another wallet."""
     shared = SharedAccountSequence()
     # Pre-bind to this manager's wallet so observe does not cross-wallet.
     manager = _signing_manager(shared)
@@ -422,6 +424,32 @@ async def test_explicit_seq_success_still_binds_and_advances_hint():
         foreign._note_sequence_if_consumed(_tx_response(0), 5)
 
 
+@pytest.mark.asyncio
+async def test_explicit_seq_success_still_binds_and_advances_hint():
+    """Code-0 inclusion advances the hint even when build bypassed it."""
+    shared = SharedAccountSequence()
+    manager = _signing_manager(shared)
+    manager._pre_flight_checks = AsyncMock()
+    manager._log_tx_response = Mock()
+    manager._raise_if_expired = AsyncMock()
+
+    async def fake_build(*args, **kwargs):
+        return ("HASH1", 200_000, Mock(), 42)
+
+    manager._build_and_broadcast = fake_build
+    success = Mock()
+    success.tx_response = _tx_response(0)
+    manager.wait_for_tx = AsyncMock(return_value=success)
+    manager._raise_for_status = Mock()
+
+    pending = _pending(manager)
+    await manager._attempt_submissions(pending, gas_limit=200_000, account_seq=42)
+    await pending.wait()
+
+    assert shared.address == str(manager.wallet.address())
+    assert shared.next_sequence == 43
+
+
 def test_max_retries_rejects_negative_and_non_int():
     with pytest.raises(ValueError, match="max_retries"):
         _signing_manager(max_retries=-1)
@@ -429,8 +457,21 @@ def test_max_retries_rejects_negative_and_non_int():
         _signing_manager(max_retries=1.5)  # type: ignore[arg-type]
 
 
-def test_max_retries_default_and_per_call_override():
+def test_max_retries_constructor_default():
     manager = _signing_manager(max_retries=5)
+    assert manager.default_max_retries == 5
+
+
+@pytest.mark.asyncio
+async def test_submit_transaction_per_call_max_retries_overrides_default():
+    manager = _signing_manager(max_retries=5)
+    manager._attempt_submissions = AsyncMock()
+    pending = await manager.submit_transaction(
+        type_url="/cosmos.bank.v1beta1.MsgSend",
+        msgs=_msgs(),
+        max_retries=1,
+    )
+    assert pending.max_retries == 1
     assert manager.default_max_retries == 5
 
 
@@ -502,6 +543,12 @@ def test_shared_sequence_binds_signer_not_caller_address():
     assert mock_client.tx_manager.shared_sequence is shared
 
 
+async def _await_autostake_tasks(worker: AlloraWorker) -> None:
+    tasks = list(worker._autostake_tasks)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_autostake_callback_holds_submit_lock():
     """Rewards-settled autostake must serialize under the same submit lock."""
@@ -536,7 +583,8 @@ async def test_autostake_callback_holds_submit_lock():
     event.addresses = ["allo1test"]
     event.rewards = ["1000000"]
 
-    task = asyncio.create_task(worker._handle_rewards_settled(event, 1))
+    # Handler returns after scheduling; lock work runs on a detached task.
+    await worker._handle_rewards_settled(event, 1)
     await entered.wait()
     assert lock.locked()
 
@@ -555,7 +603,7 @@ async def test_autostake_callback_holds_submit_lock():
     assert not submit_got_lock.is_set()
 
     release.set()
-    await task
+    await _await_autostake_tasks(worker)
     await waiter
     assert submit_got_lock.is_set()
 
@@ -662,10 +710,10 @@ def _rewards_event(*, topic_id=69, addresses=None, rewards=None):
 
 
 @pytest.mark.asyncio
-async def test_autostake_without_shared_sequence_skips_lock():
+async def test_autostake_without_external_lock_skips_lock():
     worker, use_case = _autostake_worker()
     use_case.handle_rewards_settled = AsyncMock()
-    # Poison the lock: if the handler took it, this would hang / fail.
+    # Poison the private lock: if the handler took it, this would hang / fail.
     await worker._submit_lock.acquire()
     try:
         await asyncio.wait_for(
@@ -675,6 +723,28 @@ async def test_autostake_without_shared_sequence_skips_lock():
     finally:
         worker._submit_lock.release()
     use_case.handle_rewards_settled.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_autostake_with_shared_lock_but_no_shared_sequence_still_locks():
+    """Same-wallet workers that share only the lock must still serialize autostake."""
+    lock = asyncio.Lock()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_handle(event, block_height=None):
+        entered.set()
+        await release.wait()
+
+    worker, use_case = _autostake_worker(lock=lock)
+    use_case.handle_rewards_settled = slow_handle
+
+    await worker._handle_rewards_settled(_rewards_event(), 1)
+    await entered.wait()
+    assert lock.locked()
+    release.set()
+    await _await_autostake_tasks(worker)
+    assert not lock.locked()
 
 
 @pytest.mark.asyncio
@@ -693,8 +763,10 @@ async def test_autostake_pre_lock_filters_return_early(event):
     use_case.handle_rewards_settled = AsyncMock()
 
     await worker._handle_rewards_settled(event, 1)
+    await _await_autostake_tasks(worker)
     use_case.handle_rewards_settled.assert_not_awaited()
     assert not lock.locked()
+    assert not worker._autostake_tasks
 
 
 @pytest.mark.asyncio
@@ -714,6 +786,7 @@ async def test_autostake_hold_timeout_is_swallowed_and_releases_lock(caplog):
 
     with caplog.at_level("ERROR"):
         await worker._handle_rewards_settled(_rewards_event(), 1)
+        await _await_autostake_tasks(worker)
 
     assert not lock.locked()
     assert any("Autostake" in r.message and "abandoned" in r.message for r in caplog.records)
@@ -735,5 +808,26 @@ async def test_autostake_inner_timeout_error_still_propagates():
     use_case.handle_rewards_settled = boom
 
     with pytest.raises(asyncio.TimeoutError, match="grpc deadline"):
-        await worker._handle_rewards_settled(_rewards_event(), 1)
+        await worker._autostake_under_submit_lock(_rewards_event(), 1)
     assert not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_autostake_handler_returns_before_lock_work_finishes():
+    """Websocket gather must not wait on the submit lock."""
+    lock = asyncio.Lock()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_handle(event, block_height=None):
+        entered.set()
+        await release.wait()
+
+    worker, use_case = _autostake_worker(lock=lock)
+    use_case.handle_rewards_settled = slow_handle
+
+    await asyncio.wait_for(worker._handle_rewards_settled(_rewards_event(), 1), timeout=0.5)
+    await entered.wait()
+    assert lock.locked()
+    release.set()
+    await _await_autostake_tasks(worker)

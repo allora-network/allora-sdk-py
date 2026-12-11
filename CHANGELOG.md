@@ -4,8 +4,8 @@
 
 ## v1.8.0
 
-- Shared account-sequence hint for same-wallet workers: `SharedAccountSequence` is a process-local lower bound that co-located `TxManager`s apply at build time so concurrent submitters do not keep rediscovering the same lagging chain query. The hint advances only on a code-0 inclusion, or on a landed failure whose events carry this signer's consumed `acc_seq=<addr>/<seq>`; it never advances on ante failures that leave the sequence unspent, and it no longer resets on ASM. Workers that share a wallet can pass one instance via `shared_sequence`; the submit lock and wallet binding are required when it is set. Autostake holds that lock (with a timeout) so reward staking cannot race payload submits.
-- Configurable default `max_retries` on the RPC client and worker factories (`ALLORA_MAX_RETRIES` wins over `MAX_RETRIES`).
+- Shared account-sequence hint for same-wallet workers: `SharedAccountSequence` is a process-local lower bound that co-located `TxManager`s apply at build time so concurrent submitters do not keep rediscovering the same lagging chain query. The hint advances only on a code-0 inclusion, or on a landed failure whose events carry this signer's consumed `acc_seq=<addr>/<seq>`; it never advances on ante failures that leave the sequence unspent, and it no longer resets on ASM. Workers that share a wallet can pass one instance via `shared_sequence`; the submit lock and wallet binding are required when it is set. When a shared `lock` is supplied (with or without `shared_sequence`), autostake takes that lock on a detached task (with a timeout) so reward staking cannot race payload submits or stall the websocket reader; single-worker setups keep the private lock and skip that serialization.
+- Configurable default `max_retries` on the RPC client and worker factories (`ALLORA_MAX_RETRIES` wins; bare `MAX_RETRIES` remains an opt-in fallback when the namespaced var is unset).
 
 ## v1.7.0
 

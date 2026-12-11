@@ -515,7 +515,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         self.show_banner = show_banner
 
         self.submitted_nonces = TimestampOrderedSet()
+        # True when the caller supplied a lock (multi-worker same-wallet). A
+        # private per-worker lock does not need to serialize autostake.
+        self._external_submit_lock = lock is not None
         self._submit_lock = lock if lock is not None else asyncio.Lock()
+        self._autostake_tasks: set[asyncio.Task] = set()
 
         setup_sdk_logging(debug=debug)
 
@@ -1230,9 +1234,15 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         Cheap no-op filters run before the lock. The hold is capped with
         ``submit_hold_timeout_secs`` like ``_maybe_submit``. The lock is
         non-reentrant: a custom use case must not call back into a lock-taking
-        worker method from ``handle_rewards_settled`` (deadlock). When no
-        ``shared_sequence`` is attached, skip the lock to preserve single-worker
-        timing.
+        worker method from ``handle_rewards_settled`` (deadlock).
+
+        Locking runs only when the caller supplied a shared ``lock`` (with or
+        without ``shared_sequence``). Single-worker setups keep the private
+        lock and skip serialization so timing is unchanged.
+
+        The websocket event dispatcher ``await``s this callback, so the locked
+        work is scheduled on a detached task: holding the submit lock must not
+        stall the reader (and every other subscription on that client).
         """
         from allora_sdk.worker.autostake import extract_reward_amount_uallo
 
@@ -1244,15 +1254,30 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if reward_uallo is None or reward_uallo <= 0:
             return
 
-        tx_manager = getattr(self.client, "tx_manager", None)
-        needs_lock = (
-            tx_manager is not None
-            and getattr(tx_manager, "shared_sequence", None) is not None
-        )
-        if not needs_lock:
+        if not self._external_submit_lock:
             await self.use_case.handle_rewards_settled(event, block_height)
             return
 
+        task = asyncio.create_task(
+            self._autostake_under_submit_lock(event, block_height),
+            name=f"autostake-topic-{self.topic_id}",
+        )
+        self._autostake_tasks.add(task)
+        task.add_done_callback(self._autostake_task_done)
+
+    def _autostake_task_done(self, task: asyncio.Task) -> None:
+        self._autostake_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(f"❌ Autostake task failed for topic {self.topic_id}: {exc}")
+
+    async def _autostake_under_submit_lock(
+        self,
+        event: EventRewardsSettled,
+        block_height: int | None = None,
+    ) -> None:
         async with self._submit_lock:
             hold = async_timeout.timeout(self.submit_hold_timeout_secs)
             try:
@@ -1502,6 +1527,13 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             except (asyncio.CancelledError, Exception):
                 pass
         self._faucet_task = None
+
+        autostake_tasks = [t for t in getattr(self, "_autostake_tasks", ()) if not t.done()]
+        for t in autostake_tasks:
+            t.cancel()
+        if autostake_tasks:
+            await asyncio.gather(*autostake_tasks, return_exceptions=True)
+        self._autostake_tasks.clear()
 
         still_running = [fut for fut in getattr(self, "_faucet_io_futures", ()) if not fut.done()]
         if still_running:

@@ -97,15 +97,19 @@ def test_huge_window_is_capped():
     assert _run(_Worker(10_000)) == DEFAULT_POLLING_INTERVAL_SECS
 
 
-@pytest.mark.parametrize("param", ["block_duration_secs", "submit_hold_timeout_secs"])
+@pytest.mark.parametrize(
+    "param",
+    ["block_duration_secs", "submit_hold_timeout_secs", "max_retries", "shared_sequence"],
+)
 @pytest.mark.parametrize("factory", ["inferer", "reputer", "forecaster"])
 def test_factories_actually_forward_block_duration(factory, param):
     """Accepting the argument is not the same as passing it on.
 
-    A factory that took `block_duration_secs` and dropped it would satisfy a
-    signature check while leaving the estimate untunable. Checked structurally
-    rather than by construction because the factories build a wallet and client
-    first, which needs an environment this test has no business requiring.
+    A factory that took `block_duration_secs` (or another trailing knob) and
+    dropped it would satisfy a signature check while leaving the value
+    untunable. Checked structurally rather than by construction because the
+    factories build a wallet and client first, which needs an environment this
+    test has no business requiring.
     """
     import ast
     import inspect

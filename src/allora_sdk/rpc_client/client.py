@@ -120,9 +120,11 @@ def resolve_tx_settings_from_env(
     honoured no matter which entry point built the client. Explicit arguments
     always win; only None is looked up.
 
-    For retries: ``ALLORA_MAX_RETRIES`` wins over unprefixed ``MAX_RETRIES`` when
-    both are set (the namespaced form is less likely to collide with other
-    components in the same container).
+    For retries: prefer ``ALLORA_MAX_RETRIES``. The bare ``MAX_RETRIES`` name is
+    an explicit opt-in fallback for older manifests; it is only read when the
+    namespaced var is unset. Prefer the namespaced form in shared containers —
+    another component's ``MAX_RETRIES`` (e.g. ``unlimited``) would otherwise
+    fail client startup or silently change this SDK's retry budget.
     """
     if fee_granter is None:
         # Blank is unset, matching _env_number/_env_bool: a k8s manifest that
@@ -140,7 +142,8 @@ def resolve_tx_settings_from_env(
     if simulate_gas_from_start is None:
         simulate_gas_from_start = _env_bool("SIMULATE_GAS_FROM_START")
     if max_retries is None:
-        # Namespaced ALLORA_MAX_RETRIES takes precedence over generic MAX_RETRIES.
+        # Namespaced ALLORA_MAX_RETRIES takes precedence; bare MAX_RETRIES is the
+        # documented opt-in fallback for older deployments only.
         max_retries = _env_number("ALLORA_MAX_RETRIES", int)
         if max_retries is None:
             max_retries = _env_number("MAX_RETRIES", int)
@@ -199,8 +202,10 @@ class AlloraRPCClient:
                 so base_gas=500000 with the default 1.2 adjustment yields gasWanted 600000.
             simulate_gas_from_start: Simulate gas before the first submission attempt (default True);
                 set False to start from base_gas / defaults and only rely on retry adjustments.
-            max_retries: Optional default TxManager retry budget for ASM / out-of-gas /
-                insufficient fees (defaults to 2 when unset).
+            max_retries: Optional default TxManager retry budget for retryable submit
+                failures (ASM, out-of-gas, insufficient fees, query-deadline /
+                broadcast timeouts, and landed-retryable errors). Defaults to 2
+                when unset.
         """
         if debug:
             logging.basicConfig(level=logging.DEBUG)
