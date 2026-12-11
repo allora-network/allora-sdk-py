@@ -120,11 +120,11 @@ def resolve_tx_settings_from_env(
     honoured no matter which entry point built the client. Explicit arguments
     always win; only None is looked up.
 
-    For retries: prefer ``ALLORA_MAX_RETRIES``. The bare ``MAX_RETRIES`` name is
-    an explicit opt-in fallback for older manifests; it is only read when the
-    namespaced var is unset. Prefer the namespaced form in shared containers —
-    another component's ``MAX_RETRIES`` (e.g. ``unlimited``) would otherwise
-    fail client startup or silently change this SDK's retry budget.
+    For retries: prefer ``ALLORA_MAX_RETRIES``. Bare ``MAX_RETRIES`` is an
+    automatic legacy fallback read only when the namespaced var (and the
+    explicit argument) are unset. Prefer the namespaced form in shared
+    containers — another component's ``MAX_RETRIES`` (e.g. ``unlimited``) would
+    otherwise fail client startup or silently change this SDK's retry budget.
     """
     if fee_granter is None:
         # Blank is unset, matching _env_number/_env_bool: a k8s manifest that
@@ -142,8 +142,8 @@ def resolve_tx_settings_from_env(
     if simulate_gas_from_start is None:
         simulate_gas_from_start = _env_bool("SIMULATE_GAS_FROM_START")
     if max_retries is None:
-        # Namespaced ALLORA_MAX_RETRIES takes precedence; bare MAX_RETRIES is the
-        # documented opt-in fallback for older deployments only.
+        # Namespaced ALLORA_MAX_RETRIES takes precedence; bare MAX_RETRIES is an
+        # automatic legacy fallback for older deployments.
         max_retries = _env_number("ALLORA_MAX_RETRIES", int)
         if max_retries is None:
             max_retries = _env_number("MAX_RETRIES", int)

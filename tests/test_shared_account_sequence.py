@@ -832,3 +832,66 @@ async def test_autostake_handler_returns_before_lock_work_finishes():
     assert lock.locked()
     release.set()
     await _await_autostake_tasks(worker)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_cancels_in_flight_autostake_and_releases_lock():
+    """Detached autostake must not outlive worker shutdown while holding the lock."""
+    import types as _types
+
+    lock = asyncio.Lock()
+    entered = asyncio.Event()
+    cancelled = []
+
+    async def hanging_handle(event, block_height=None):
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(1)
+            raise
+
+    worker, use_case = _autostake_worker(lock=lock)
+    use_case.handle_rewards_settled = hanging_handle
+    worker._subscription_ids = []
+    worker.client.events = _types.SimpleNamespace(
+        unsubscribe=lambda _i: asyncio.sleep(0)
+    )
+
+    await worker._handle_rewards_settled(_rewards_event(), 1)
+    await entered.wait()
+    assert lock.locked()
+    assert worker._autostake_tasks
+
+    ctx = _types.SimpleNamespace(cleanup=lambda: asyncio.sleep(0))
+    await asyncio.wait_for(worker._cleanup(ctx), timeout=2.0)
+
+    assert cancelled == [1]
+    assert not lock.locked()
+    assert worker._autostake_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_shutting_down_skips_scheduling_autostake():
+    worker, use_case = _autostake_worker(lock=asyncio.Lock())
+    use_case.handle_rewards_settled = AsyncMock()
+    worker._shutting_down = True
+
+    await worker._handle_rewards_settled(_rewards_event(), 1)
+
+    assert worker._autostake_tasks == set()
+    use_case.handle_rewards_settled.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_autostake_exits_if_shutdown_won_the_lock_race():
+    """A waiter that acquires the lock mid-cleanup must not delegate."""
+    lock = asyncio.Lock()
+    worker, use_case = _autostake_worker(lock=lock)
+    use_case.handle_rewards_settled = AsyncMock()
+    worker._shutting_down = True
+
+    await worker._autostake_under_submit_lock(_rewards_event(), 1)
+
+    use_case.handle_rewards_settled.assert_not_awaited()
+    assert not lock.locked()

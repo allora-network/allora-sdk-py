@@ -1258,8 +1258,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             await self.use_case.handle_rewards_settled(event, block_height)
             return
 
-        # Avoid scheduling work that outlives shutdown. Re-check after create:
-        # cleanup may have started between the flag read and task registration.
+        # Avoid scheduling work that outlives shutdown. The real race is after
+        # the lock is acquired (see `_autostake_under_submit_lock`); cleanup and
+        # this callback share one event loop, so nothing can interleave between
+        # this flag read and create_task.
         if self._shutting_down:
             return
         task = asyncio.create_task(
@@ -1268,8 +1270,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         )
         self._autostake_tasks.add(task)
         task.add_done_callback(self._autostake_task_done)
-        if self._shutting_down:
-            task.cancel()
 
     def _autostake_task_done(self, task: asyncio.Task) -> None:
         self._autostake_tasks.discard(task)
@@ -1277,7 +1277,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return
         exc = task.exception()
         if exc is not None:
-            logger.error(f"❌ Autostake task failed for topic {self.topic_id}: {exc}")
+            logger.error(
+                f"❌ Autostake task failed for topic {self.topic_id}: {exc}",
+                exc_info=exc,
+            )
 
     async def _autostake_under_submit_lock(
         self,
@@ -1285,6 +1288,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         block_height: int | None = None,
     ) -> None:
         async with self._submit_lock:
+            # Cleanup cancels startup/faucet tasks before autostake tasks, so a
+            # waiter already queued on this lock can acquire it mid-shutdown.
+            if self._shutting_down:
+                return
             hold = async_timeout.timeout(self.submit_hold_timeout_secs)
             try:
                 async with hold:
