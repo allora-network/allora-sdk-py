@@ -1226,9 +1226,45 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         Autostake txs go through the same TxManager / shared_sequence as window
         submissions; without the lock they can resolve and advance the hint
         concurrently with a lock-held payload cycle.
+
+        Cheap no-op filters run before the lock. The hold is capped with
+        ``submit_hold_timeout_secs`` like ``_maybe_submit``. The lock is
+        non-reentrant: a custom use case must not call back into a lock-taking
+        worker method from ``handle_rewards_settled`` (deadlock). When no
+        ``shared_sequence`` is attached, skip the lock to preserve single-worker
+        timing.
         """
-        async with self._submit_lock:
+        from allora_sdk.worker.autostake import extract_reward_amount_uallo
+
+        if not isinstance(self.use_case, SupportsAutoStake) or self.use_case.autostake is None:
+            return
+        if getattr(event, "topic_id", None) != self.topic_id:
+            return
+        reward_uallo = extract_reward_amount_uallo(event, self.address)
+        if reward_uallo is None or reward_uallo <= 0:
+            return
+
+        tx_manager = getattr(self.client, "tx_manager", None)
+        needs_lock = (
+            tx_manager is not None
+            and getattr(tx_manager, "shared_sequence", None) is not None
+        )
+        if not needs_lock:
             await self.use_case.handle_rewards_settled(event, block_height)
+            return
+
+        async with self._submit_lock:
+            hold = async_timeout.timeout(self.submit_hold_timeout_secs)
+            try:
+                async with hold:
+                    await self.use_case.handle_rewards_settled(event, block_height)
+            except asyncio.TimeoutError:
+                if not hold.expired:
+                    raise
+                logger.error(
+                    f"❌ Autostake for topic {self.topic_id} exceeded "
+                    f"{self.submit_hold_timeout_secs}s while holding submit lock; abandoned"
+                )
 
     async def _maybe_submit(self, ctx: Context, nonce: Optional[int] = None):
         await self._ensure_initialized()

@@ -938,35 +938,52 @@ class TxManager:
         pending._set_exception(TxTimeoutError("Transaction failed after maximum retries"))
 
 
-    # Ante failures discard IncrementSequenceDecorator writes. Everything else
-    # that lands (code 0 or post-ante msg failure, including execution OOG) has
-    # consumed the sequence.
-    _ANTE_NON_CONSUMING_ERRORS = (
-        AccountSequenceMismatchError,
-        InsufficientFeesError,
-        TxExpiredError,
-    )
-    _ANTE_NON_CONSUMING_SDK_CODES = frozenset({13, 30, 32})
+    def _events_confirm_acc_seq(self, tx_response, sequence: int) -> bool:
+        """True when deliverTx events prove ante signed this address/sequence.
 
-    def _sequence_was_consumed(self, tx_response) -> bool:
-        """True when a landed tx's sequence was committed on chain."""
+        ``SigVerificationDecorator`` emits ``tx.acc_seq=<addr>/<seq>`` only after
+        ante auth succeeds. When ante fails, BaseApp discards those writes and
+        that event is absent — so a failed response *with* this event is positive
+        evidence the sequence was consumed (msg/execution failure after ante).
+        """
+        address = str(self.wallet.address())
+        expected = f"{address}/{sequence}"
+        events = list(getattr(tx_response, "events", None) or [])
+        for log in getattr(tx_response, "logs", None) or []:
+            events.extend(getattr(log, "events", None) or [])
+        for ev in events:
+            for attr in getattr(ev, "attributes", None) or []:
+                key = getattr(attr, "key", None)
+                val = getattr(attr, "value", None)
+                if isinstance(key, (bytes, bytearray)):
+                    key = key.decode()
+                if isinstance(val, (bytes, bytearray)):
+                    val = val.decode()
+                if key in ("acc_seq", "tx.acc_seq") and val == expected:
+                    return True
+        return False
+
+    def _sequence_was_consumed(self, tx_response, sequence: Optional[int]) -> bool:
+        """True when a landed tx's sequence was committed on chain.
+
+        Positive evidence only: code 0, or a non-zero response that still carries
+        this signer's ``acc_seq`` ante event. A blocklist of ante codes is not
+        enough — fee escrow / feegrant / block-gas failures can land without
+        consuming the sequence and are indistinguishable by code alone.
+        """
         code = getattr(tx_response, "code", None)
         if code == 0:
             return True
-        err = self._exception_from_tx_response(tx_response)
-        if isinstance(err, self._ANTE_NON_CONSUMING_ERRORS):
+        if sequence is None:
             return False
-        codespace = getattr(tx_response, "codespace", "") or ""
-        if codespace == "sdk" and code in self._ANTE_NON_CONSUMING_SDK_CODES:
-            return False
-        return True
+        return self._events_confirm_acc_seq(tx_response, sequence)
 
     def _note_sequence_if_consumed(self, tx_response, sequence: Optional[int]) -> None:
         """Advance the shared hint when inclusion consumed the sequence."""
         if sequence is None or self.shared_sequence is None:
             return
         self.shared_sequence.bind(str(self.wallet.address()))
-        if self._sequence_was_consumed(tx_response):
+        if self._sequence_was_consumed(tx_response, sequence):
             self.shared_sequence.observe_consumed(sequence)
 
     async def _build_and_broadcast(
@@ -1177,8 +1194,8 @@ class TxManager:
           and the caller must return.
         - RETRY_NEW_SEQUENCE: it landed with a *retryable* failure (out-of-gas /
           sequence mismatch / insufficient fees) and retries remain. The caller
-          retries with a FRESH sequence. Ante failures do not consume the
-          sequence; post-ante failures and code 0 do (shared hint advances).
+          retries with a FRESH sequence. Shared hint advances only on positive
+          consumption evidence (code 0 or ``acc_seq`` ante event).
         - NOT_LANDED: no last hash, not landed, or the re-query failed — the
           caller falls through to its normal retry path.
 

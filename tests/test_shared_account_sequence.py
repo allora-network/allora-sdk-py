@@ -95,8 +95,42 @@ def _pending(manager: TxManager, max_retries: int = 2) -> PendingTx:
     )
 
 
-def _tx_response(code: int, raw_log: str = "", codespace: str = "sdk") -> Mock:
-    return Mock(code=code, codespace=codespace, txhash="HASH1", raw_log=raw_log, gas_wanted=0, gas_used=0)
+def _tx_response(
+    code: int,
+    raw_log: str = "",
+    codespace: str = "sdk",
+    *,
+    events: list | None = None,
+) -> Mock:
+    return Mock(
+        code=code,
+        codespace=codespace,
+        txhash="HASH1",
+        raw_log=raw_log,
+        gas_wanted=0,
+        gas_used=0,
+        events=events or [],
+        logs=[],
+    )
+
+
+def _acc_seq_events(address: str, sequence: int) -> list:
+    return [
+        Mock(
+            type="tx",
+            attributes=[Mock(key="acc_seq", value=f"{address}/{sequence}")],
+        )
+    ]
+
+
+def _seq_from_tx_bytes(tx_bytes: bytes) -> int:
+    from cosmpy.protos.cosmos.tx.v1beta1.tx_pb2 import AuthInfo, TxRaw
+
+    raw = TxRaw()
+    raw.ParseFromString(tx_bytes)
+    auth_info = AuthInfo()
+    auth_info.ParseFromString(raw.auth_info_bytes)
+    return int(auth_info.signer_infos[0].sequence)
 
 
 @pytest.mark.asyncio
@@ -238,7 +272,7 @@ async def test_timeout_not_landed_does_not_advance_shared_hint():
 @pytest.mark.asyncio
 async def test_asm_keeps_hint_so_stale_query_still_uses_it():
     """After a successful code-0 submit, an ASM from a lagging query must not
-    clear the hint — the next build should still resolve above the stale chain."""
+    clear the hint — the next *real* build should still sign above the stale chain."""
     shared = SharedAccountSequence()
     manager = _signing_manager(shared)
     manager._pre_flight_checks = AsyncMock()
@@ -250,48 +284,55 @@ async def test_asm_keeps_hint_so_stale_query_still_uses_it():
     manager._note_sequence_if_consumed(_tx_response(0), 10)
     assert shared.next_sequence == 11
 
-    resolved: list[int] = []
+    signed_seqs: list[int] = []
 
-    async def realish_build(type_url, msgs, gas_limit, fee_mult, gas_mult, seq, **kwargs):
-        # Mirror resolve: explicit seq wins; else max(chain=10, hint).
-        chain_seq = 10
-        if seq is not None:
-            resolved_seq = seq
-        else:
-            resolved_seq = shared.next_base(chain_seq)
-        resolved.append(resolved_seq)
-        if len(resolved) == 1:
-            raise AccountSequenceMismatchError("account sequence mismatch")
-        return ("HASH2", 200_000, Mock(), resolved_seq)
+    async def broadcast_side_effect(req):
+        signed_seqs.append(_seq_from_tx_bytes(req.tx_bytes))
+        if len(signed_seqs) == 1:
+            return Mock(
+                tx_response=Mock(
+                    txhash="",
+                    code=32,
+                    raw_log="account sequence mismatch",
+                    codespace="sdk",
+                )
+            )
+        return Mock(
+            tx_response=Mock(txhash="HASH2", code=0, raw_log="", codespace="")
+        )
 
-    manager._build_and_broadcast = realish_build
+    manager.tx_client.broadcast_tx = AsyncMock(side_effect=broadcast_side_effect)
     success = Mock()
     success.tx_response = _tx_response(0)
     manager.wait_for_tx = AsyncMock(return_value=success)
     manager._raise_for_status = Mock()
-    manager._bail_if_landed = AsyncMock(return_value=_LandedOutcome.NOT_LANDED)
 
     pending = _pending(manager, max_retries=1)
     await manager._attempt_submissions(pending, gas_limit=200_000, account_seq=None)
     await pending.wait()
 
     assert shared.next_sequence == 12
-    # Both attempts resolved from the hint (11), not the stale chain (10).
-    assert resolved == [11, 11]
+    # Both real builds signed the hint (11), not the stale chain query (10).
+    assert signed_seqs == [11, 11]
 
 
 @pytest.mark.asyncio
-async def test_landed_post_ante_oog_advances_shared_hint():
-    """Msg-execution OOG consumes the sequence; the shared hint must advance."""
+async def test_landed_post_ante_oog_with_acc_seq_advances_shared_hint():
+    """Msg-execution OOG after ante carries acc_seq; the shared hint must advance."""
     shared = SharedAccountSequence()
     manager = _signing_manager(shared)
+    addr = str(manager.wallet.address())
     pending = _pending(manager, max_retries=0)
     pending.last_tx_hash = "HASH1"
     pending.last_sequence = 10
     pending.attempt = 0
 
-    # Non-sdk / generic OOG-style response: raw_log triggers OutOfGasError.
-    landed = _tx_response(11, "out of gas in location: WriteFlat; gasWanted: 1", codespace="sdk")
+    landed = _tx_response(
+        11,
+        "out of gas in location: WriteFlat; gasWanted: 1",
+        codespace="sdk",
+        events=_acc_seq_events(addr, 10),
+    )
     manager._try_confirm_landed = AsyncMock(return_value=landed)
 
     outcome = await manager._bail_if_landed(pending)
@@ -299,6 +340,52 @@ async def test_landed_post_ante_oog_advances_shared_hint():
     assert isinstance(manager._exception_from_tx_response(landed), OutOfGasError)
     assert shared.next_sequence == 11
     with pytest.raises(OutOfGasError):
+        await pending.wait()
+
+
+@pytest.mark.asyncio
+async def test_landed_sdk5_without_acc_seq_does_not_advance_shared_hint():
+    """Ante fee-escrow insufficient funds can land without consuming the sequence."""
+    shared = SharedAccountSequence()
+    manager = _signing_manager(shared)
+    pending = _pending(manager, max_retries=0)
+    pending.last_tx_hash = "HASH1"
+    pending.last_sequence = 10
+    pending.attempt = 0
+
+    landed = _tx_response(5, "insufficient funds", codespace="sdk", events=[])
+    manager._try_confirm_landed = AsyncMock(return_value=landed)
+
+    outcome = await manager._bail_if_landed(pending)
+    assert outcome is _LandedOutcome.FINALIZED
+    assert shared.next_sequence is None
+    with pytest.raises(Exception):
+        await pending.wait()
+
+
+@pytest.mark.asyncio
+async def test_landed_sdk5_with_acc_seq_advances_shared_hint():
+    """Msg-execution insufficient funds after ante still consumed the sequence."""
+    shared = SharedAccountSequence()
+    manager = _signing_manager(shared)
+    addr = str(manager.wallet.address())
+    pending = _pending(manager, max_retries=0)
+    pending.last_tx_hash = "HASH1"
+    pending.last_sequence = 10
+    pending.attempt = 0
+
+    landed = _tx_response(
+        5,
+        "insufficient funds",
+        codespace="sdk",
+        events=_acc_seq_events(addr, 10),
+    )
+    manager._try_confirm_landed = AsyncMock(return_value=landed)
+
+    outcome = await manager._bail_if_landed(pending)
+    assert outcome is _LandedOutcome.FINALIZED
+    assert shared.next_sequence == 11
+    with pytest.raises(Exception):
         await pending.wait()
 
 
@@ -411,6 +498,7 @@ async def test_autostake_callback_holds_submit_lock():
         await release.wait()
 
     mock_use_case = MagicMock()
+    mock_use_case.autostake = object()
     mock_use_case.handle_rewards_settled = slow_handle
     mock_client = MagicMock()
     mock_client.tx_manager = MagicMock()
@@ -421,11 +509,17 @@ async def test_autostake_callback_holds_submit_lock():
         use_case=mock_use_case,
         client=mock_client,
         address="allo1test",
+        topic_id=69,
         lock=lock,
         shared_sequence=shared,
     )
 
-    task = asyncio.create_task(worker._handle_rewards_settled(MagicMock(), 1))
+    event = MagicMock()
+    event.topic_id = 69
+    event.addresses = ["allo1test"]
+    event.rewards = ["1000000"]
+
+    task = asyncio.create_task(worker._handle_rewards_settled(event, 1))
     await entered.wait()
     assert lock.locked()
 

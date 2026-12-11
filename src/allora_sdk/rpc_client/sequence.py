@@ -11,12 +11,13 @@ hint is ``max(chain, last_consumed + 1)``.
 
 Contract:
 - Only read or write while holding the shared submit lock.
-- Advance only when the sequence was actually consumed (code 0, or a landed
-  post-ante failure). Known ante failures (sdk 13/30/32, fees, timeout height)
-  must not raise the hint.
+- Advance only on positive evidence of consumption: code 0, or a landed failure
+  that carries the signer ``tx.acc_seq`` ante event (ante passed; deliver failed).
+  Ante failures discard IncrementSequenceDecorator writes and must not raise the
+  hint — response codes alone cannot tell those apart from msg failures.
 - Bind to one wallet address at attach time; do not share across wallets.
-- Do not clear the hint on ASM: with consumption-gated advances the hint is a
-  correct lower bound, and resetting it undoes the lagging-indexer benefit.
+- Do not clear the hint on ASM: a correctly advanced hint is a lower bound, and
+  resetting it undoes the lagging-indexer benefit.
 """
 
 from __future__ import annotations
