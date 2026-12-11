@@ -26,6 +26,7 @@ from allora_sdk.rpc_client.chain_errors import (
     parse_abci_codespace_code,
 )
 from allora_sdk.rpc_client.config import AlloraNetworkConfig
+from allora_sdk.rpc_client.sequence import SharedAccountSequence
 from allora_sdk.rpc_client.protos.cosmos.auth.v1beta1 import QueryAccountInfoRequest, QueryAccountRequest
 from allora_sdk.rpc_client.protos.cosmos.bank.v1beta1 import QueryBalanceRequest
 from allora_sdk.rpc_client.protos.cosmos.base.abci.v1beta1 import TxResponse
@@ -87,6 +88,9 @@ class PendingTx:
         self.last_tx_hash: Optional[str] = None
         self.last_gas_limit: Optional[int] = None
         self.last_fee: Optional[Coin] = None
+        # Sequence used for the last accepted broadcast (for shared-hint updates
+        # when inclusion is confirmed via _bail_if_landed rather than wait_for_tx).
+        self.last_sequence: Optional[int] = None
         # Classified error of the last confirmed-landed tx, valid only when the
         # most recent _bail_if_landed call returned RETRY_NEW_SEQUENCE — lets the
         # retry handler reuse details (e.g. gas_wanted) without re-querying the
@@ -283,6 +287,8 @@ class TxManager:
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
         tendermint_client: Optional[CosmosBaseTendermintV1Beta1ServiceLike] = None,
+        max_retries: Optional[int] = None,
+        shared_sequence: Optional[SharedAccountSequence] = None,
     ):
         if max_fees is not None and max_fees <= 0:
             raise ValueError(f"max_fees must be a positive integer, got {max_fees}")
@@ -293,6 +299,8 @@ class TxManager:
             not math.isfinite(account_sequence_retry_delay) or account_sequence_retry_delay < 0
         ):
             raise ValueError(f"account_sequence_retry_delay must be a finite value >= 0, got {account_sequence_retry_delay}")
+        if max_retries is not None and (not isinstance(max_retries, int) or isinstance(max_retries, bool) or max_retries < 0):
+            raise ValueError(f"max_retries must be an int >= 0, got {max_retries!r}")
         if gas_adjustment is not None and (not math.isfinite(gas_adjustment) or gas_adjustment <= 0):
             raise ValueError(f"gas_adjustment must be a finite value > 0, got {gas_adjustment}")
         if gas_adjustment is not None and gas_adjustment < 1.0:
@@ -327,6 +335,15 @@ class TxManager:
         # Used to read the chain tip for the pre-broadcast expiry check; when
         # absent, expiry is left to the chain's own CheckTx rejection.
         self.tendermint_client = tendermint_client
+        # Default retry budget for submit_transaction when the caller omits
+        # max_retries. 2 preserves historical behaviour; deployments can raise
+        # it (e.g. ALLORA_MAX_RETRIES=8) for multi-topic same-wallet ASM noise.
+        self.default_max_retries = 2 if max_retries is None else max_retries
+        # Optional in-process next-seq hint shared across TxManagers on one wallet.
+        # Advance when the sequence was consumed (code 0 or post-ante failure).
+        self.shared_sequence = shared_sequence
+        if shared_sequence is not None:
+            shared_sequence.bind(str(wallet.address()))
         self.config = config
         self.query_interval_secs = query_interval_secs
         self.query_timeout_secs = query_timeout_secs
@@ -371,13 +388,17 @@ class TxManager:
         type_url: str,
         msgs: list[Any],
         fee_tier: FeeTier = FeeTier.STANDARD,
-        max_retries: int = 2,
+        max_retries: Optional[int] = None,
         timeout: Optional[timedelta] = None,
         account_seq: Optional[int] = None,
         timeout_height: Optional[int] = None,
     ) -> "PendingTx":
         if self.wallet is None:
             raise Exception('No wallet configured. Initialize client with private key or mnemonic.')
+
+        retries = self.default_max_retries if max_retries is None else max_retries
+        if not isinstance(retries, int) or isinstance(retries, bool) or retries < 0:
+            raise ValueError(f"max_retries must be an int >= 0, got {retries!r}")
 
         estimated_gas_limit: Optional[int] = None
         if self.simulate_gas_from_start:
@@ -420,7 +441,7 @@ class TxManager:
             type_url=type_url,
             msgs=msgs,
             fee_tier=fee_tier,
-            max_retries=max_retries,
+            max_retries=retries,
             timeout=timeout,
             timeout_height=timeout_height,
         )
@@ -672,6 +693,7 @@ class TxManager:
                 pending.last_tx_hash = tx_hash
                 pending.last_gas_limit = used_gas_limit
                 pending.last_fee = used_fee
+                pending.last_sequence = used_sequence
                 next_account_seq = used_sequence
 
                 # Await current attempt
@@ -679,6 +701,9 @@ class TxManager:
                 assert resp.tx_response is not None
                 self._log_tx_response(resp.tx_response)
                 next_account_seq = used_sequence + 1
+                # Shared hint advances when the sequence was consumed. Ante
+                # failures (ASM, fees, timeout height) discard those writes.
+                self._note_sequence_if_consumed(resp.tx_response, used_sequence)
                 self._raise_for_status(resp.tx_response)
 
                 logger.debug(f"✅ Transaction included in block!")
@@ -735,6 +760,10 @@ class TxManager:
                 # the future instead of resetting the sequence and re-landing.
                 if await self._bail_if_landed(pending) is _LandedOutcome.FINALIZED:
                     return
+
+                # Do not clear the shared hint here. Consumption-gated advances
+                # keep it a correct lower bound; resetting would throw away the
+                # lagging-indexer benefit this PR exists for.
 
                 if pending._same_seq_rebroadcast:
                     # This attempt was a deliberate same-sequence idempotency
@@ -909,6 +938,54 @@ class TxManager:
         pending._set_exception(TxTimeoutError("Transaction failed after maximum retries"))
 
 
+    def _events_confirm_acc_seq(self, tx_response, sequence: int) -> bool:
+        """True when deliverTx events prove ante signed this address/sequence.
+
+        ``SigVerificationDecorator`` emits ``tx.acc_seq=<addr>/<seq>`` only after
+        ante auth succeeds. When ante fails, BaseApp discards those writes and
+        that event is absent — so a failed response *with* this event is positive
+        evidence the sequence was consumed (msg/execution failure after ante).
+        """
+        address = str(self.wallet.address())
+        expected = f"{address}/{sequence}"
+        events = list(getattr(tx_response, "events", None) or [])
+        for log in getattr(tx_response, "logs", None) or []:
+            events.extend(getattr(log, "events", None) or [])
+        for ev in events:
+            for attr in getattr(ev, "attributes", None) or []:
+                key = getattr(attr, "key", None)
+                val = getattr(attr, "value", None)
+                if isinstance(key, (bytes, bytearray)):
+                    key = key.decode()
+                if isinstance(val, (bytes, bytearray)):
+                    val = val.decode()
+                if key in ("acc_seq", "tx.acc_seq") and val == expected:
+                    return True
+        return False
+
+    def _sequence_was_consumed(self, tx_response, sequence: Optional[int]) -> bool:
+        """True when a landed tx's sequence was committed on chain.
+
+        Positive evidence only: code 0, or a non-zero response that still carries
+        this signer's ``acc_seq`` ante event. A blocklist of ante codes is not
+        enough — fee escrow / feegrant / block-gas failures can land without
+        consuming the sequence and are indistinguishable by code alone.
+        """
+        code = getattr(tx_response, "code", None)
+        if code == 0:
+            return True
+        if sequence is None:
+            return False
+        return self._events_confirm_acc_seq(tx_response, sequence)
+
+    def _note_sequence_if_consumed(self, tx_response, sequence: Optional[int]) -> None:
+        """Advance the shared hint when inclusion consumed the sequence."""
+        if sequence is None or self.shared_sequence is None:
+            return
+        self.shared_sequence.bind(str(self.wallet.address()))
+        if self._sequence_was_consumed(tx_response, sequence):
+            self.shared_sequence.observe_consumed(sequence)
+
     async def _build_and_broadcast(
         self,
         type_url: str,
@@ -946,7 +1023,20 @@ class TxManager:
         if resp.info is None:
             raise Exception('account_info query response is none')
         info = resp.info
-        resolved_seq = account_seq if account_seq is not None else info.sequence
+        chain_seq = info.sequence
+        # Explicit account_seq bypasses the shared hint (caller owns sequencing).
+        if account_seq is not None:
+            resolved_seq = account_seq
+        elif self.shared_sequence is not None:
+            resolved_seq = self.shared_sequence.next_base(chain_seq)
+            if resolved_seq != chain_seq:
+                logger.debug(
+                    "Using shared sequence hint %s (chain reported %s)",
+                    resolved_seq,
+                    chain_seq,
+                )
+        else:
+            resolved_seq = chain_seq
         logger.debug(f"Account info: seq={resolved_seq}, num={info.account_number}")
 
         tx.seal(
@@ -1103,9 +1193,9 @@ class TxManager:
           retryable failure with no retries left — the future is resolved here
           and the caller must return.
         - RETRY_NEW_SEQUENCE: it landed with a *retryable* failure (out-of-gas /
-          sequence mismatch / insufficient fees) and retries remain. It consumed
-          its on-chain sequence, so the caller must retry with a FRESH sequence
-          (reusing the old one would just seq-mismatch and waste a cycle).
+          sequence mismatch / insufficient fees) and retries remain. The caller
+          retries with a FRESH sequence. Shared hint advances only on positive
+          consumption evidence (code 0 or ``acc_seq`` ante event).
         - NOT_LANDED: no last hash, not landed, or the re-query failed — the
           caller falls through to its normal retry path.
 
@@ -1118,6 +1208,8 @@ class TxManager:
         if landed_resp is None:
             return _LandedOutcome.NOT_LANDED
         err = self._exception_from_tx_response(landed_resp)
+        if pending.last_sequence is not None:
+            self._note_sequence_if_consumed(landed_resp, pending.last_sequence)
         if (
             isinstance(err, _RETRYABLE_TX_ERRORS)
             and pending.attempt < pending.max_retries

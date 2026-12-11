@@ -2,6 +2,11 @@
 
 # CHANGELOG
 
+## v1.8.0
+
+- Shared account-sequence hint for same-wallet workers: `SharedAccountSequence` is a process-local lower bound that co-located `TxManager`s apply at build time so concurrent submitters do not keep rediscovering the same lagging chain query. The hint advances only on a code-0 inclusion, or on a landed failure whose events carry this signer's consumed `acc_seq=<addr>/<seq>`; it never advances on ante failures that leave the sequence unspent, and it does not reset on ASM. Workers that share a wallet can pass one instance via `shared_sequence`; the submit lock and wallet binding are required when it is set. When a shared `lock` is supplied (with or without `shared_sequence`), autostake takes that lock on a detached task (with a timeout) so reward staking cannot race payload submits or stall the websocket reader; single-worker setups keep the private lock and skip that serialization.
+- Configurable default `max_retries` on the RPC client and worker factories (`ALLORA_MAX_RETRIES` wins; bare `MAX_RETRIES` is an automatic legacy fallback when the namespaced var is unset).
+
 ## v1.7.0
 
 - Opt-in retries for `AlloraAPIClient`: pass `backoff=Backoff.default()` (base 1 s, max 30 s, jitter 0.1) or `Backoff(base_delay, max_delay, jitter)`. Off by default. Mirrors the Go SDK's `WithBackoff` / `WithDefaultBackoff`: idempotent requests only, up to 5 attempts, retries 408, 429, 5xx and transient transport errors (never 401/402/404), delay doubles up to `max_delay` with ± jitter, a valid `Retry-After` (or body `retry_after`, including `0`) overrides the delay and may exceed `max_delay`. The client `timeout` bounds the whole call (attempts plus retry waits). The final error is the same typed error as without retries. `BackoffFetcher` wraps any `Fetcher`, so custom fetchers can opt in.

@@ -61,6 +61,7 @@ from allora_sdk.worker.types import (
     WorkerResult,
 )
 from allora_sdk.rpc_client.compat import PermissionQueryUnavailable
+from allora_sdk.worker.sequence import SharedAccountSequence
 from allora_sdk.worker.utils import init_worker_wallet, is_block_not_ready
 
 logger = logging.getLogger("allora_sdk")
@@ -140,6 +141,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         simulate_gas_from_start: Optional[bool] = None,
         block_duration_secs: float = DEFAULT_BLOCK_DURATION_SECS,
         submit_hold_timeout_secs: float = DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS,
+        max_retries: Optional[int] = None,
+        shared_sequence: Optional[SharedAccountSequence] = None,
     ):
         """
         Create an AlloraWorker configured as an inferer.
@@ -186,6 +189,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
+                max_retries=max_retries,
             ),
         )
         return AlloraWorker[EventWorkerSubmissionWindowOpened, TInfererRunFnResult](
@@ -210,6 +214,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             lock=lock,
             debug=debug,
             show_banner=show_banner,
+            shared_sequence=shared_sequence,
         )
 
     @classmethod
@@ -235,6 +240,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         simulate_gas_from_start: Optional[bool] = None,
         block_duration_secs: float = DEFAULT_BLOCK_DURATION_SECS,
         submit_hold_timeout_secs: float = DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS,
+        max_retries: Optional[int] = None,
+        shared_sequence: Optional[SharedAccountSequence] = None,
     ) -> "AlloraWorker[EventReputerSubmissionWindowOpened, InputValueBundle]":
         """
         Create an AlloraWorker configured as a reputer.
@@ -284,6 +291,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
+                max_retries=max_retries,
             ),
         )
         return AlloraWorker[EventReputerSubmissionWindowOpened, InputValueBundle](
@@ -307,6 +315,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             lock=lock,
             debug=debug,
             show_banner=show_banner,
+            shared_sequence=shared_sequence,
         )
 
     @classmethod
@@ -332,6 +341,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         simulate_gas_from_start: Optional[bool] = None,
         block_duration_secs: float = DEFAULT_BLOCK_DURATION_SECS,
         submit_hold_timeout_secs: float = DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS,
+        max_retries: Optional[int] = None,
+        shared_sequence: Optional[SharedAccountSequence] = None,
     ) -> "AlloraWorker[EventWorkerSubmissionWindowOpened, TForecasterRunFnResult]":
         """
         Create an AlloraWorker configured as a forecaster.
@@ -379,6 +390,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 gas_adjustment=gas_adjustment,
                 base_gas=base_gas,
                 simulate_gas_from_start=simulate_gas_from_start,
+                max_retries=max_retries,
             ),
         )
         return AlloraWorker[EventWorkerSubmissionWindowOpened, TForecasterRunFnResult](
@@ -402,6 +414,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             lock=lock,
             debug=debug,
             show_banner=show_banner,
+            shared_sequence=shared_sequence,
         )
 
 
@@ -420,6 +433,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         show_banner: bool = True,
         block_duration_secs: float = DEFAULT_BLOCK_DURATION_SECS,
         submit_hold_timeout_secs: float = DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS,
+        shared_sequence: Optional[SharedAccountSequence] = None,
     ) -> None:
         """
         Initialize the Allora worker.
@@ -439,6 +453,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 [MIN_POLLING_INTERVAL_SECS, DEFAULT_POLLING_INTERVAL_SECS].
             max_unfulfilled_nonces: Maximum number of nonces to process per cycle
             lock: if multiple AlloraWorkers are using the same address, pass the same asyncio.Lock to all of them to avoid account sequence issues
+            shared_sequence: Optional shared next-sequence hint bound onto each worker's TxManager (requires the same ``lock``; same object for all same-wallet workers)
             submit_hold_timeout_secs: Cap on one submission cycle while holding the lock, including user predict/loss code
             debug: Enable debug logging
         """
@@ -446,6 +461,23 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             raise ValueError("no use_case provided")
         if client is None:
             raise ValueError('no client provided')
+        if shared_sequence is not None:
+            if lock is None:
+                raise ValueError(
+                    "shared_sequence requires a shared asyncio.Lock; "
+                    "pass the same lock to every same-wallet worker"
+                )
+            tx_manager = getattr(client, "tx_manager", None)
+            if tx_manager is None:
+                raise ValueError("shared_sequence requires a client with a tx_manager")
+            existing = getattr(tx_manager, "shared_sequence", None)
+            if existing is not None and existing is not shared_sequence:
+                raise ValueError(
+                    "client.tx_manager is already bound to a different shared_sequence"
+                )
+            # Bind to the signer, not the caller-supplied address string.
+            shared_sequence.bind(str(tx_manager.wallet.address()))
+            tx_manager.shared_sequence = shared_sequence
 
         self._initialized = False
         self._init_lock = asyncio.Lock()
@@ -483,7 +515,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         self.show_banner = show_banner
 
         self.submitted_nonces = TimestampOrderedSet()
+        # True when the caller supplied a lock (multi-worker same-wallet). A
+        # private per-worker lock does not need to serialize autostake.
+        self._external_submit_lock = lock is not None
         self._submit_lock = lock if lock is not None else asyncio.Lock()
+        self._autostake_tasks: set[asyncio.Task] = set()
 
         setup_sdk_logging(debug=debug)
 
@@ -1121,7 +1157,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             id = await self.client.events.subscribe_new_block_events_typed(
                 EventRewardsSettled,
                 [EventAttributeCondition("topic_id", "=", f'"{str(self.topic_id)}"')],
-                self.use_case.handle_rewards_settled,
+                self._handle_rewards_settled,
             )
             self._subscription_ids.append(id)
             logger.info(
@@ -1188,6 +1224,85 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         except Exception as e:
             logger.error(f"Error handling event: {e}")
 
+    async def _handle_rewards_settled(self, event: EventRewardsSettled, block_height: int | None = None) -> None:
+        """Serialize autostake submits with payload submits under the shared lock.
+
+        Autostake txs go through the same TxManager / shared_sequence as window
+        submissions; without the lock they can resolve and advance the hint
+        concurrently with a lock-held payload cycle.
+
+        Cheap no-op filters run before the lock. The hold is capped with
+        ``submit_hold_timeout_secs`` like ``_maybe_submit``. The lock is
+        non-reentrant: a custom use case must not call back into a lock-taking
+        worker method from ``handle_rewards_settled`` (deadlock).
+
+        Locking runs only when the caller supplied a shared ``lock`` (with or
+        without ``shared_sequence``). Single-worker setups keep the private
+        lock and skip serialization so timing is unchanged.
+
+        The websocket event dispatcher ``await``s this callback, so the locked
+        work is scheduled on a detached task: holding the submit lock must not
+        stall the reader (and every other subscription on that client).
+        """
+        from allora_sdk.worker.autostake import extract_reward_amount_uallo
+
+        if not isinstance(self.use_case, SupportsAutoStake) or self.use_case.autostake is None:
+            return
+        if getattr(event, "topic_id", None) != self.topic_id:
+            return
+        reward_uallo = extract_reward_amount_uallo(event, self.address)
+        if reward_uallo is None or reward_uallo <= 0:
+            return
+
+        if not self._external_submit_lock:
+            await self.use_case.handle_rewards_settled(event, block_height)
+            return
+
+        # Avoid scheduling work that outlives shutdown. The real race is after
+        # the lock is acquired (see `_autostake_under_submit_lock`); cleanup and
+        # this callback share one event loop, so nothing can interleave between
+        # this flag read and create_task.
+        if self._shutting_down:
+            return
+        task = asyncio.create_task(
+            self._autostake_under_submit_lock(event, block_height),
+            name=f"autostake-topic-{self.topic_id}",
+        )
+        self._autostake_tasks.add(task)
+        task.add_done_callback(self._autostake_task_done)
+
+    def _autostake_task_done(self, task: asyncio.Task) -> None:
+        self._autostake_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                f"❌ Autostake task failed for topic {self.topic_id}: {exc}",
+                exc_info=exc,
+            )
+
+    async def _autostake_under_submit_lock(
+        self,
+        event: EventRewardsSettled,
+        block_height: int | None = None,
+    ) -> None:
+        async with self._submit_lock:
+            # Cleanup cancels startup/faucet tasks before autostake tasks, so a
+            # waiter already queued on this lock can acquire it mid-shutdown.
+            if self._shutting_down:
+                return
+            hold = async_timeout.timeout(self.submit_hold_timeout_secs)
+            try:
+                async with hold:
+                    await self.use_case.handle_rewards_settled(event, block_height)
+            except asyncio.TimeoutError:
+                if not hold.expired:
+                    raise
+                logger.error(
+                    f"❌ Autostake for topic {self.topic_id} exceeded "
+                    f"{self.submit_hold_timeout_secs}s while holding submit lock; abandoned"
+                )
 
     async def _maybe_submit(self, ctx: Context, nonce: Optional[int] = None):
         await self._ensure_initialized()
@@ -1257,6 +1372,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             try:
                 # Each use case resolves its own topic and sizes its payload
                 # timeout from it, so the worker no longer carries the topic.
+                # Account sequence (including any shared hint) is owned by TxManager.
                 result = await self.use_case.submit(nonce, account_seq)
                 if isinstance(result, AlreadySubmittedError):
                     logger.info(f"⚠️ Already submitted for this epoch: topic_id={self.topic_id} nonce={nonce} code={result.code}")
@@ -1365,11 +1481,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 break
 
             # TxManager resolves the account sequence at build time (and
-            # re-resolves it on its retries). Precomputing base_sequence + i
-            # goes stale whenever an earlier submission ends without consuming
-            # a sequence (expired payload, CheckTx rejection), so every later
-            # nonce in the cycle would start with a mismatch. Serial awaits
-            # still guarantee ordering.
+            # re-resolves it on its retries), applying any shared sequence hint
+            # there. Precomputing base_sequence + i here goes stale whenever an
+            # earlier submission ends without consuming a sequence.
             logger.info(f"👉 Found new nonce {nonce} for topic {self.topic_id}, submitting...")
             await submit(nonce, None)
 
@@ -1426,6 +1540,15 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             except (asyncio.CancelledError, Exception):
                 pass
         self._faucet_task = None
+
+        tasks_set = getattr(self, "_autostake_tasks", None)
+        if tasks_set:
+            autostake_tasks = [t for t in list(tasks_set) if not t.done()]
+            for t in autostake_tasks:
+                t.cancel()
+            if autostake_tasks:
+                await asyncio.gather(*autostake_tasks, return_exceptions=True)
+            tasks_set.clear()
 
         still_running = [fut for fut in getattr(self, "_faucet_io_futures", ()) if not fut.done()]
         if still_running:
