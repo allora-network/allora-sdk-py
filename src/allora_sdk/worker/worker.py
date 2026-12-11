@@ -1258,12 +1258,18 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             await self.use_case.handle_rewards_settled(event, block_height)
             return
 
+        # Avoid scheduling work that outlives shutdown. Re-check after create:
+        # cleanup may have started between the flag read and task registration.
+        if self._shutting_down:
+            return
         task = asyncio.create_task(
             self._autostake_under_submit_lock(event, block_height),
             name=f"autostake-topic-{self.topic_id}",
         )
         self._autostake_tasks.add(task)
         task.add_done_callback(self._autostake_task_done)
+        if self._shutting_down:
+            task.cancel()
 
     def _autostake_task_done(self, task: asyncio.Task) -> None:
         self._autostake_tasks.discard(task)
@@ -1528,12 +1534,14 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 pass
         self._faucet_task = None
 
-        autostake_tasks = [t for t in getattr(self, "_autostake_tasks", ()) if not t.done()]
-        for t in autostake_tasks:
-            t.cancel()
-        if autostake_tasks:
-            await asyncio.gather(*autostake_tasks, return_exceptions=True)
-        self._autostake_tasks.clear()
+        tasks_set = getattr(self, "_autostake_tasks", None)
+        if tasks_set:
+            autostake_tasks = [t for t in list(tasks_set) if not t.done()]
+            for t in autostake_tasks:
+                t.cancel()
+            if autostake_tasks:
+                await asyncio.gather(*autostake_tasks, return_exceptions=True)
+            tasks_set.clear()
 
         still_running = [fut for fut in getattr(self, "_faucet_io_futures", ()) if not fut.done()]
         if still_running:

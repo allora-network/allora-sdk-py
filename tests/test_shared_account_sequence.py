@@ -546,7 +546,8 @@ def test_shared_sequence_binds_signer_not_caller_address():
 async def _await_autostake_tasks(worker: AlloraWorker) -> None:
     tasks = list(worker._autostake_tasks)
     if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # Propagate unexpected task failures so these tests catch crashes.
+        await asyncio.gather(*tasks)
 
 
 @pytest.mark.asyncio
