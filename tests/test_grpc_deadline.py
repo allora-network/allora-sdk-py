@@ -207,7 +207,6 @@ async def test_hold_cancels_a_live_pending_submission(monkeypatch):
     worker.submit_hold_timeout_secs = 1.0
     monkeypatch.setattr(worker, "_ensure_initialized", AsyncMock())
     monkeypatch.setattr(worker, "_log_balance", AsyncMock())
-    monkeypatch.setattr(worker, "_maybe_faucet_request", AsyncMock())
 
     loop = asyncio.get_running_loop()
     retrieved: list[dict] = []
@@ -267,7 +266,6 @@ async def test_terminal_pre_broadcast_deadline_does_not_mark_the_nonce_submitted
     worker._ctx = Context()
     monkeypatch.setattr(worker, "_ensure_initialized", AsyncMock())
     monkeypatch.setattr(worker, "_log_balance", AsyncMock())
-    monkeypatch.setattr(worker, "_maybe_faucet_request", AsyncMock())
 
     await asyncio.wait_for(worker._maybe_submit(worker._ctx), timeout=5)
     assert 7 not in worker.submitted_nonces

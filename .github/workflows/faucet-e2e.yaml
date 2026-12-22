@@ -65,6 +65,7 @@ jobs:
 
       - name: Run faucet e2e test
         env:
+          RUN_FAUCET_E2E: "1"
           ALLORA_API_KEY: ${{ secrets.FAUCET_E2E_API_KEY || secrets.ALLORA_API_KEY }}
           FORGE_URL: ${{ secrets.FORGE_URL }}
         run: uv run pytest tests -m faucet_e2e -v -rs
