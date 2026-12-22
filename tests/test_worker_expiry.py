@@ -57,7 +57,6 @@ def _use_case_returning(result) -> MagicMock:
 def _neutralize(worker: AlloraWorker, monkeypatch) -> None:
     monkeypatch.setattr(worker, "_ensure_initialized", AsyncMock())
     monkeypatch.setattr(worker, "_log_balance", AsyncMock())
-    monkeypatch.setattr(worker, "_maybe_faucet_request", AsyncMock())
 
 
 @pytest.mark.asyncio

@@ -99,7 +99,14 @@ def test_huge_window_is_capped():
 
 @pytest.mark.parametrize(
     "param",
-    ["block_duration_secs", "submit_hold_timeout_secs", "max_retries", "shared_sequence"],
+    [
+        "block_duration_secs",
+        "submit_hold_timeout_secs",
+        "max_retries",
+        "client",
+        "install_signal_handlers",
+        "auto_fund",
+    ],
 )
 @pytest.mark.parametrize("factory", ["inferer", "reputer", "forecaster"])
 def test_factories_actually_forward_block_duration(factory, param):
@@ -142,13 +149,15 @@ def test_newest_factory_params_are_last_so_positional_callers_are_unaffected(fac
         n for n, prm in inspect.signature(getattr(AlloraWorker, factory)).parameters.items()
         if prm.kind is prm.POSITIONAL_OR_KEYWORD
     ]
-    assert names[-4:] == [
+    assert names[-6:] == [
         "block_duration_secs",
         "submit_hold_timeout_secs",
         "max_retries",
-        "shared_sequence",
+        "client",
+        "install_signal_handlers",
+        "auto_fund",
     ], (
-        f"{factory} ends with {names[-4:]}; a mid-signature insertion rebinds positional callers"
+        f"{factory} ends with {names[-6:]}; a mid-signature insertion rebinds positional callers"
     )
 
 

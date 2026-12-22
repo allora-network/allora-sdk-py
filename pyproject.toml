@@ -143,14 +143,23 @@ commands = [["mypy", { replace = "posargs", default = ["src", "tests"], extend =
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "asyncio: mark test as async test",
     "integration: live-network smoke tests (optional in CI)",
-    "faucet_e2e: live Forge faucet funding test; spends a testnet payout, runs only with -m faucet_e2e",
+    "faucet_e2e: live Forge faucet funding test; spends a testnet payout, runs only with RUN_FAUCET_E2E=1",
 ]
 
 [dependency-groups]
 dev = [
     "betterproto2-compiler>=0.7.1",
+    "grpcio-tools",
+    "jinja2>=3.1.6",
+    "pyyaml",
+    "pytest>=8.4.1",
+    "pytest-asyncio>=1.1.0",
+    "pytest-timeout>=2.4.0",
+    "fastapi",
+    "starlette",
     "pyright>=1.1.407",
 ]

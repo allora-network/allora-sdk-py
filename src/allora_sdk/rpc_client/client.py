@@ -181,6 +181,8 @@ class AlloraRPCClient:
         base_gas: Optional[int] = None,
         simulate_gas_from_start: Optional[bool] = None,
         max_retries: Optional[int] = None,
+        grpc_channel: Optional[ReconnectingGRPCChannel] = None,
+        events: Optional[AlloraWebsocketSubscriber] = None,
     ):
         """
         Initialize the Allora blockchain client.
@@ -216,14 +218,21 @@ class AlloraRPCClient:
 
         parsed_url = parse_url(self.network.url)
 
+        self._owns_grpc = False
+        self._owns_events = False
+
         if parsed_url.protocol == Protocol.GRPC:
-            self.grpc_client = ReconnectingGRPCChannel(
-                host=parsed_url.hostname,
-                port=parsed_url.port,
-                ssl=parsed_url.secure,
-                max_age_secs=self.network.grpc_max_connection_age_secs,
-                drain_window_secs=self.network.grpc_drain_window_secs,
-            )
+            if grpc_channel is not None:
+                self.grpc_client = grpc_channel
+            else:
+                self.grpc_client = ReconnectingGRPCChannel(
+                    host=parsed_url.hostname,
+                    port=parsed_url.port,
+                    ssl=parsed_url.secure,
+                    max_age_secs=self.network.grpc_max_connection_age_secs,
+                    drain_window_secs=self.network.grpc_drain_window_secs,
+                )
+                self._owns_grpc = True
 
             # Set up gRPC services. The default deadline bounds every unary call;
             # without it a stream that never gets headers waits forever.
@@ -278,13 +287,16 @@ class AlloraRPCClient:
         self.mint       = MintClient(query_client=mint_query)
         self.feemarket  = FeemarketClient(query_client=feemarket_query)
 
-        if self.network.websocket_url is not None:
+        if events is not None:
+            self.events = events
+        elif self.network.websocket_url is not None:
             self.events = AlloraWebsocketSubscriber(
                 self.network.websocket_url,
                 event_recv_timeout_secs=self.network.event_recv_timeout_secs,
                 max_event_silence_secs=self.network.max_event_silence_secs,
                 heartbeat=self.network.websocket_heartbeat,
             )
+            self._owns_events = True
 
         logger.debug(f"Initialized Allora client for {self.network.chain_id}")
 
@@ -342,13 +354,13 @@ class AlloraRPCClient:
 
 
     async def close(self):
-        """Close client and cleanup resources."""
+        """Close client and cleanup resources owned by this instance."""
         logger.debug("Closing Allora client")
-        if hasattr(self, "events") and self.events:
+        if self._owns_events and hasattr(self, "events") and self.events:
             await self.events.stop()
         if hasattr(self, "tx_manager") and self.tx_manager:
             await self.tx_manager.close()
-        if hasattr(self, "grpc_client") and self.grpc_client:
+        if self._owns_grpc and hasattr(self, "grpc_client") and self.grpc_client:
             self.grpc_client.close()
 
 

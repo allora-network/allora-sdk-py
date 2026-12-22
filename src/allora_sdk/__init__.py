@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING, Any
 
 __all__ = [
     "AlloraWorker",
+    "SanityCheckConfig",
+    "AutoStakeConfig",
+    "AutoStakeTargetType",
     "AlloraRPCClient",
     "AlloraAPIClient",
     "AlloraNetworkConfig",
@@ -33,6 +36,9 @@ __all__ = [
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "AlloraWorker": (".worker", "AlloraWorker"),
+    "SanityCheckConfig": (".worker", "SanityCheckConfig"),
+    "AutoStakeConfig": (".worker", "AutoStakeConfig"),
+    "AutoStakeTargetType": (".worker", "AutoStakeTargetType"),
     "AlloraRPCClient": (".rpc_client", "AlloraRPCClient"),
     "AlloraNetworkConfig": (".rpc_client", "AlloraNetworkConfig"),
     "AlloraWalletConfig": (".rpc_client", "AlloraWalletConfig"),
@@ -74,7 +80,7 @@ if TYPE_CHECKING:
         TxManager,
     )
     from .rpc_client.protos.emissions.v3 import ValueBundle
-    from .worker import AlloraWorker
+    from .worker import AlloraWorker, AutoStakeConfig, AutoStakeTargetType, SanityCheckConfig
     from .worker.context import RunContext
     from .worker.utils import (
         get_block_time,

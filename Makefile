@@ -133,6 +133,8 @@ $(PROTO_STAMP): \
   $(PROTO_INIT_TEMPLATE) \
   Makefile \
   | $(ALLORA_PROTOS_DIR)
+	# Verify codegen tools exist before wiping existing generated protos.
+	$(PYTHON_COMMAND) -c "import grpc_tools, betterproto2_compiler"
 	rm -rf "$(ALLORA_PROTOS_DIR)"
 	mkdir -p "$(ALLORA_PROTOS_DIR)"
 
@@ -160,9 +162,9 @@ $(PROTO_STAMP): \
 
 	touch "$@"
 
-# Convenience alias
-.PHONY: proto
-proto: $(PROTO_STAMP)
+# Convenience aliases
+.PHONY: proto protos
+proto protos: $(PROTO_STAMP)
 
 # --- Interface generation
 $(INTERFACE_STAMP): \

@@ -143,7 +143,6 @@ def _worker(use_case) -> AlloraWorker:
 def _neutralize(worker: AlloraWorker, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(worker, "_ensure_initialized", AsyncMock())
     monkeypatch.setattr(worker, "_log_balance", AsyncMock())
-    monkeypatch.setattr(worker, "_maybe_faucet_request", AsyncMock())
 
 
 def _use_case_returning(result: BaseException) -> MagicMock:
