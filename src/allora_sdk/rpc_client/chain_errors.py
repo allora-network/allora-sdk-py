@@ -17,6 +17,10 @@ SDK_CODESPACE = "sdk"
 
 # --- sdk codes -----------------------------------------------------------------
 
+# ErrMempoolIsFull — CheckTx refused the tx because the node's mempool is at
+# capacity. The tx was never admitted, so its sequence is unspent.
+SDK_ERR_MEMPOOL_IS_FULL = 20
+
 # ErrTxTimeoutHeight — timeout_height passed before the tx could land.
 SDK_ERR_TX_TIMEOUT_HEIGHT = 30
 
@@ -81,6 +85,11 @@ def is_permission_denied_code(code: int) -> bool:
 def is_tx_timeout_height(codespace: str, code: int) -> bool:
     """True for sdk ErrTxTimeoutHeight."""
     return codespace == SDK_CODESPACE and code == SDK_ERR_TX_TIMEOUT_HEIGHT
+
+
+def is_mempool_full(codespace: str, code: int) -> bool:
+    """True for sdk ErrMempoolIsFull."""
+    return codespace == SDK_CODESPACE and code == SDK_ERR_MEMPOOL_IS_FULL
 
 
 def parse_abci_codespace_code(message: str) -> Optional[tuple[str, int]]:
