@@ -22,6 +22,7 @@ from cosmpy.protos.cosmos.tx.v1beta1.tx_pb2 import TxRaw as CosmpyTxRaw
 from allora_sdk.rpc_client.chain_errors import (
     SDK_CODESPACE,
     SDK_ERR_TX_TIMEOUT_HEIGHT,
+    is_mempool_full,
     is_tx_timeout_height,
     parse_abci_codespace_code,
 )
@@ -61,6 +62,12 @@ logger = logging.getLogger("allora_sdk")
 # escalated) limit, so the ladder is 1.0x / 1.15x / 1.30x instead of
 # compounding to 1.0x / 1.3x / 2.08x.
 GAS_RETRY_STEP = 0.15
+
+# Defaults for waiting out a full mempool (sdk code 20) before giving up.
+# A full mempool is a burst that drains as blocks are committed, so a short
+# fixed delay is enough; the waits are capped separately from max_retries.
+DEFAULT_MEMPOOL_FULL_RETRY_DELAY = 3.0
+DEFAULT_MEMPOOL_FULL_MAX_WAITS = 10
 
 
 class PendingTx:
@@ -208,6 +215,17 @@ class TxExpiredError(TxError):
     """
 
 
+class MempoolFullError(TxError):
+    """Raised when CheckTx rejects a broadcast because the mempool is full
+    (chain codespace ``sdk``, code 20).
+
+    The tx was never admitted, so its account sequence is unspent and the same
+    operation can be re-broadcast once the mempool drains. ``TxManager`` waits
+    and re-broadcasts on its own; this only surfaces after that budget is spent.
+    Subclasses TxError so role-level ``except TxError`` handling keeps working.
+    """
+
+
 class SimulationUnavailableError(Exception):
     """Simulate RPC failed for a transport / deadline reason.
 
@@ -289,6 +307,8 @@ class TxManager:
         tendermint_client: Optional[CosmosBaseTendermintV1Beta1ServiceLike] = None,
         max_retries: Optional[int] = None,
         shared_sequence: Optional[SharedAccountSequence] = None,
+        mempool_full_retry_delay: Optional[float] = None,
+        mempool_full_max_waits: Optional[int] = None,
     ):
         if max_fees is not None and max_fees <= 0:
             raise ValueError(f"max_fees must be a positive integer, got {max_fees}")
@@ -301,6 +321,16 @@ class TxManager:
             raise ValueError(f"account_sequence_retry_delay must be a finite value >= 0, got {account_sequence_retry_delay}")
         if max_retries is not None and (not isinstance(max_retries, int) or isinstance(max_retries, bool) or max_retries < 0):
             raise ValueError(f"max_retries must be an int >= 0, got {max_retries!r}")
+        if mempool_full_retry_delay is not None and (
+            not math.isfinite(mempool_full_retry_delay) or mempool_full_retry_delay < 0
+        ):
+            raise ValueError(f"mempool_full_retry_delay must be a finite value >= 0, got {mempool_full_retry_delay}")
+        if mempool_full_max_waits is not None and (
+            not isinstance(mempool_full_max_waits, int)
+            or isinstance(mempool_full_max_waits, bool)
+            or mempool_full_max_waits < 0
+        ):
+            raise ValueError(f"mempool_full_max_waits must be an int >= 0, got {mempool_full_max_waits!r}")
         if gas_adjustment is not None and (not math.isfinite(gas_adjustment) or gas_adjustment <= 0):
             raise ValueError(f"gas_adjustment must be a finite value > 0, got {gas_adjustment}")
         if gas_adjustment is not None and gas_adjustment < 1.0:
@@ -318,6 +348,15 @@ class TxManager:
         self.fee_granter: Optional[Address] = _parse_fee_granter(fee_granter)
         self.max_fees = max_fees
         self.account_sequence_retry_delay = account_sequence_retry_delay
+        # Waiting out a full mempool (sdk code 20). These waits re-broadcast the
+        # same attempt, so they neither consume max_retries nor climb the gas
+        # ladder: raising gas_wanted under block-gas congestion only adds to it.
+        self.mempool_full_retry_delay: float = (
+            DEFAULT_MEMPOOL_FULL_RETRY_DELAY if mempool_full_retry_delay is None else mempool_full_retry_delay
+        )
+        self.mempool_full_max_waits: int = (
+            DEFAULT_MEMPOOL_FULL_MAX_WAITS if mempool_full_max_waits is None else mempool_full_max_waits
+        )
         # The single gas multiplier in the SDK. It sizes the gas estimate, and
         # nothing else multiplies on top of it: the retry ladder in
         # _attempt_submissions is 1.0 + attempt*GAS_RETRY_STEP (non-compounding),
@@ -606,6 +645,49 @@ class TxManager:
             return True
         return False
 
+    async def _broadcast_through_full_mempool(
+        self,
+        pending: "PendingTx",
+        start: datetime,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[str, int, Coin, int]:
+        """``_build_and_broadcast``, waiting out CheckTx "mempool is full" rejections.
+
+        A full mempool rejects the tx before admission, so the sequence is
+        unspent and rebuilding at the same sequence is safe (the rebuild also
+        refreshes sequence and fee). The submission window is usually much
+        longer than a mempool burst takes to drain, so failing the operation on
+        the first rejection gives up a submission that would have landed.
+
+        Bounded by ``mempool_full_max_waits``, the caller's timeout and the
+        tx's ``timeout_height``; once spent, ``MempoolFullError`` propagates.
+        """
+        waits = 0
+        while True:
+            try:
+                return await self._build_and_broadcast(*args, **kwargs)
+            except MempoolFullError as err:
+                if waits >= self.mempool_full_max_waits:
+                    raise
+                delay = self.mempool_full_retry_delay
+                if pending.timeout:
+                    remaining = (start + pending.timeout - datetime.now()).total_seconds()
+                    if remaining <= delay:
+                        raise
+                waits += 1
+                logger.warning(
+                    "Mempool is full, re-broadcasting in %.1fs (wait %d/%d): %s",
+                    delay,
+                    waits,
+                    self.mempool_full_max_waits,
+                    err.message,
+                )
+                await asyncio.sleep(delay)
+                # The window may have closed while waiting; a doomed tx is
+                # TxExpiredError, handled by the caller like any other attempt.
+                await self._raise_if_expired(pending)
+
     async def _raise_if_expired(self, pending: "PendingTx") -> None:
         """Raise TxExpiredError when the tx can no longer land within its timeout_height.
 
@@ -679,7 +761,9 @@ class TxManager:
 
                 await self._pre_flight_checks()
 
-                tx_hash, used_gas_limit, used_fee, used_sequence = await self._build_and_broadcast(
+                tx_hash, used_gas_limit, used_fee, used_sequence = await self._broadcast_through_full_mempool(
+                    pending,
+                    start,
                     pending.type_url,
                     pending.msgs,
                     attempt_gas_limit,
@@ -1296,6 +1380,16 @@ class TxManager:
         # it is a terminal, expected outcome handled without retry.
         if is_tx_timeout_height(resp.codespace, resp.code):
             return TxExpiredError(
+                codespace=resp.codespace,
+                code=resp.code,
+                message=resp.raw_log,
+                tx_hash=resp.txhash,
+            )
+
+        # sdk ErrMempoolIsFull — CheckTx refused admission; transient and
+        # handled by waiting, so classified by codespace+code, not raw_log.
+        if is_mempool_full(resp.codespace, resp.code):
+            return MempoolFullError(
                 codespace=resp.codespace,
                 code=resp.code,
                 message=resp.raw_log,

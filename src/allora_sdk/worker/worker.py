@@ -34,7 +34,7 @@ from allora_sdk.rpc_client.client_websocket_events import EventAttributeConditio
 from allora_sdk.rpc_client.compat import epoch_nonce
 from allora_sdk.rpc_client.config import TESTNET_CHAIN_ID, AlloraNetworkConfig, AlloraWalletConfig
 from allora_sdk.rpc_client.chain_errors import is_permission_denied_code
-from allora_sdk.rpc_client.tx_manager import FeeTier, TxError, TxExpiredError, TxTimeoutError
+from allora_sdk.rpc_client.tx_manager import FeeTier, MempoolFullError, TxError, TxExpiredError, TxTimeoutError
 from allora_sdk.utils import Context, TimestampOrderedSet, format_allo_from_uallo
 from allora_sdk.logging_config import setup_sdk_logging
 from allora_sdk.worker.forecaster import Forecaster, TForecasterRunFn, TForecasterRunFnResult
@@ -1386,6 +1386,16 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                     # TxTimeoutError and stays open.
                     logger.warning(f"⚠️ Submission window closed before the payload landed: topic_id={self.topic_id} nonce={nonce} {str(result)}")
                     self.submitted_nonces.add(nonce)
+
+                elif isinstance(result, MempoolFullError):
+                    # Transient: the tx was never admitted, so nothing landed
+                    # and the window may still be open. Keep the nonce open so
+                    # the polling / window-event cycle retries it, like
+                    # TxTimeoutError; a closed window arrives as TxExpiredError.
+                    logger.warning(
+                        f"⚠️ Mempool still full after waiting; will retry: "
+                        f"topic_id={self.topic_id} nonce={nonce} {str(result)}"
+                    )
 
                 elif isinstance(result, TxError):
                     if is_permission_denied_code(result.code):
