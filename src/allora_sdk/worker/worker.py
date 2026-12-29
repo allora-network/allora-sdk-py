@@ -59,6 +59,7 @@ from allora_sdk.worker.types import (
     UseCase,
     WorkerNotWhitelistedError,
     WorkerResult,
+    use_case_requires_sequential_nonces,
 )
 from allora_sdk.rpc_client.compat import PermissionQueryUnavailable
 from allora_sdk.worker.sequence import SharedAccountSequence
@@ -260,7 +261,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 window length / POLLS_PER_WINDOW, clamped to
                 [MIN_POLLING_INTERVAL_SECS, DEFAULT_POLLING_INTERVAL_SECS].
             min_stake_uallo: Minimum stake in uallo to top-up to (used for dynamic staking)
-            max_unfulfilled_nonces: if more than this many open nonces, skip the oldest ones
+            max_unfulfilled_nonces: Maximum number of nonces to process per cycle.
+                Has no effect while the reputer submits sequentially (the current behavior):
+                only the oldest open nonce is submitted, so at most one nonce is processed
+                per cycle. Kept for when parallel reputer submissions return.
             lock: asyncio.Lock to share with other AlloraWorker instances using the same wallet
             debug: Enable debug logging
             show_banner: Set to false to replace startup banner by one-line message
@@ -515,6 +519,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         self.show_banner = show_banner
 
         self.submitted_nonces = TimestampOrderedSet()
+        # Sequential-nonce wait state: the oldest nonce currently blocking
+        # newer submissions and how many consecutive cycles it has blocked.
+        self._blocked_nonce: Optional[int] = None
+        self._blocked_cycles = 0
         # True when the caller supplied a lock (multi-worker same-wallet). A
         # private per-worker lock does not need to serialize autostake.
         self._external_submit_lock = lock is not None
@@ -1340,9 +1348,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             self.stop()
             return
 
-        sequential = self.use_case.requires_sequential_nonces()
+        sequential = use_case_requires_sequential_nonces(self.use_case)
 
-        # catch errors so that `nonce` is still processed if query fails
         try:
             nonces = await self.use_case.get_unfulfilled_nonces()
         except Exception as err:
@@ -1352,15 +1359,19 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 # older one is still open, and submitting a newer nonce past
                 # an open older one loses the submission. Wait for the next cycle.
                 logger.warning(f"   Skipping this cycle for topic {self.topic_id}: open nonces unknown")
+                self._reset_blocked_nonce()
                 return
+            # A failed query leaves the open set unknown, but a non-sequential
+            # use case can still process the event nonce on its own. A
+            # successful empty query is different: it is complete, so the
+            # event nonce is the only candidate.
             nonces = set()
-
-        if sequential:
-            new_nonces = self._select_sequential_nonce(nonces, nonce)
         else:
-            new_nonces = { n for n in nonces if n not in self.submitted_nonces }
-            if nonce is not None and nonce not in self.submitted_nonces:
-                new_nonces.add(nonce)
+            # Only prune when the open set is known: forgetting a handled
+            # nonce that is still open would submit it again.
+            self.submitted_nonces.prune_older_than(24 * 60 * 60, keep=nonces)
+
+        new_nonces = self._select_nonces(nonces, nonce, sequential)
 
         nonces_str     = f"{nonces}" if len(nonces) > 0 else "-"
         new_nonces_str = f"{new_nonces}" if len(new_nonces) > 0 else "-"
@@ -1457,9 +1468,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 logger.error(f"❌ Error submitting for nonce {nonce}: {e}")
 
             finally:
-                # disallow unbounded growth of the nonce tracking set with a reasonable default
-                self.submitted_nonces.prune_older_than(24 * 60 * 60)
-
                 # inform whatever is listening about the result
                 if (
                     not ctx.is_cancelled() and
@@ -1488,6 +1496,17 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             await submit(nonce, None)
 
 
+    def _select_nonces(self, open_nonces: set[int], event_nonce: Optional[int], sequential: bool) -> set[int]:
+        """Build this cycle's submission candidates under the use case's policy."""
+        if sequential:
+            return self._select_sequential_nonce(open_nonces, event_nonce)
+
+        new_nonces = { n for n in open_nonces if n not in self.submitted_nonces }
+        if event_nonce is not None and event_nonce not in self.submitted_nonces:
+            new_nonces.add(event_nonce)
+        return new_nonces
+
+
     def _select_sequential_nonce(self, open_nonces: set[int], event_nonce: Optional[int]) -> set[int]:
         """Pick the single nonce to submit when nonces must be handled in order.
 
@@ -1495,21 +1514,51 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         (or given up on) nothing is submitted until it closes, even when newer
         windows are open, because a newer submission made while an older nonce
         is open is consumed and discarded by the older nonce's close.
+
+        Every outcome other than "newer nonces are blocked" ends the current
+        blocking episode, so its cycle count only spans consecutive cycles.
         """
         candidates = set(open_nonces)
-        if event_nonce is not None:
+        # A closed window cannot reopen, so an event nonce older than every
+        # nonce in a successful query is stale. Keep newer events: the query
+        # may simply lag the node that emitted them.
+        if event_nonce is not None and not (open_nonces and event_nonce < min(open_nonces)):
             candidates.add(event_nonce)
         if not candidates:
+            self._reset_blocked_nonce()
             return set()
+
         oldest = min(candidates)
-        if oldest in self.submitted_nonces:
-            newer = sorted(n for n in candidates if n > oldest)
-            if newer:
-                logger.info(
-                    f"   Topic {self.topic_id}: waiting for nonce {oldest} to close before submitting {newer}"
-                )
+        if oldest not in self.submitted_nonces:
+            self._reset_blocked_nonce()
+            return {oldest}
+
+        newer = sorted(n for n in candidates if n > oldest)
+        if not newer:
+            self._reset_blocked_nonce()
             return set()
-        return {oldest}
+
+        if oldest != self._blocked_nonce:
+            self._blocked_nonce = oldest
+            self._blocked_cycles = 0
+            logger.info(
+                f"   Topic {self.topic_id}: waiting for nonce {oldest} to close before submitting {newer}"
+            )
+        self._blocked_cycles += 1
+
+        if self._blocked_cycles == 2 * POLLS_PER_WINDOW + 1:
+            logger.warning(
+                f"   Topic {self.topic_id}: blocked on nonce {oldest} for "
+                f"{self._blocked_cycles} consecutive cycles; newer nonces {newer} "
+                f"cannot be submitted until it closes"
+            )
+        return set()
+
+
+    def _reset_blocked_nonce(self) -> None:
+        """End the current blocking episode, if any."""
+        self._blocked_nonce = None
+        self._blocked_cycles = 0
 
 
     async def _cleanup(self, ctx: Context):

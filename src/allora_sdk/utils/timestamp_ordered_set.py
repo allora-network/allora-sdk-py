@@ -60,20 +60,22 @@ class TimestampOrderedSet:
         """Remove all items from the set."""
         self._data.clear()
 
-    def prune(self, cutoff_timestamp: float) -> int:
+    def prune(self, cutoff_timestamp: float, keep: set[int] | None = None) -> int:
         """
         Remove all values with timestamps older than the cutoff.
 
         Args:
             cutoff_timestamp: Unix timestamp - items older than this are removed
+            keep: Values to preserve regardless of their age
 
         Returns:
             Number of items removed
         """
-        to_remove = []
-        for value, timestamp in self._data.items():
-            if timestamp < cutoff_timestamp:
-                to_remove.append(value)
+        keep = keep or set()
+        to_remove = [
+            value for value, timestamp in self._data.items()
+            if timestamp < cutoff_timestamp and value not in keep
+        ]
 
         removed_count = len(to_remove)
         for value in to_remove:
@@ -81,18 +83,19 @@ class TimestampOrderedSet:
 
         return removed_count
 
-    def prune_older_than(self, seconds: float) -> int:
+    def prune_older_than(self, seconds: float, keep: set[int] | None = None) -> int:
         """
         Remove all values older than the specified number of seconds.
 
         Args:
             seconds: Remove items older than this many seconds from now
+            keep: Values to preserve regardless of their age
 
         Returns:
             Number of items removed
         """
         cutoff = time.time() - seconds
-        return self.prune(cutoff)
+        return self.prune(cutoff, keep=keep)
 
     def get_timestamp(self, value: int) -> Optional[float]:
         """Get the timestamp for a specific value, or None if not found."""
