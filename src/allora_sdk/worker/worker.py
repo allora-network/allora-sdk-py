@@ -1336,10 +1336,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if ctx.is_cancelled():
             return
 
-        # Prune here rather than only in submit()'s finally: cycles that return
-        # early below must not leave the nonce history growing unbounded.
-        self.submitted_nonces.prune_older_than(24 * 60 * 60)
-
         can_submit = await self.use_case.worker_is_whitelisted()
         if not can_submit:
             logger.error(
@@ -1370,6 +1366,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             # successful empty query is different: it is complete, so the
             # event nonce is the only candidate.
             nonces = set()
+        else:
+            # Only prune when the open set is known: forgetting a handled
+            # nonce that is still open would submit it again.
+            self.submitted_nonces.prune_older_than(24 * 60 * 60, keep=nonces)
 
         new_nonces = self._select_nonces(nonces, nonce, sequential)
 

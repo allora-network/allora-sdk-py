@@ -8,6 +8,7 @@ once, only the oldest may be submitted; a newer one must wait for it to close.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -215,6 +216,33 @@ class TestReputerSequentialNonces:
         worker, use_case = _make_worker(open_nonces=set(), query_error=RuntimeError("rpc down"))
         await worker._maybe_submit_impl(worker._ctx, nonce=1100)
         use_case.submit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sequential", [True, False])
+    async def test_open_handled_nonce_older_than_a_day_is_not_resubmitted(self, sequential):
+        worker, use_case = _make_worker(open_nonces={1000}, sequential=sequential)
+        two_days_ago = time.time() - 2 * 24 * 60 * 60
+        worker.submitted_nonces.add(900, timestamp=two_days_ago)
+        worker.submitted_nonces.add(1000, timestamp=two_days_ago)
+
+        await worker._maybe_submit_impl(worker._ctx)
+
+        use_case.submit.assert_not_awaited()
+        assert 1000 in worker.submitted_nonces
+        assert 900 not in worker.submitted_nonces, "closed nonces must still expire"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sequential", [True, False])
+    async def test_failed_query_does_not_expire_handled_nonces(self, sequential):
+        worker, use_case = _make_worker(
+            open_nonces=set(), query_error=RuntimeError("rpc down"), sequential=sequential
+        )
+        worker.submitted_nonces.add(1000, timestamp=time.time() - 2 * 24 * 60 * 60)
+
+        await worker._maybe_submit_impl(worker._ctx, nonce=1000)
+
+        use_case.submit.assert_not_awaited()
+        assert 1000 in worker.submitted_nonces
 
     @pytest.mark.asyncio
     async def test_policy_is_resolved_once_per_cycle(self):
