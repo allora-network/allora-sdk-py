@@ -1372,7 +1372,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             # event nonce is the only candidate.
             nonces = set()
 
-        new_nonces = self._select_nonces(nonces, nonce)
+        new_nonces = self._select_nonces(nonces, nonce, sequential)
 
         nonces_str     = f"{nonces}" if len(nonces) > 0 else "-"
         new_nonces_str = f"{new_nonces}" if len(new_nonces) > 0 else "-"
@@ -1498,9 +1498,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             await submit(nonce, None)
 
 
-    def _select_nonces(self, open_nonces: set[int], event_nonce: Optional[int]) -> set[int]:
+    def _select_nonces(self, open_nonces: set[int], event_nonce: Optional[int], sequential: bool) -> set[int]:
         """Build this cycle's submission candidates under the use case's policy."""
-        sequential = getattr(self.use_case, "requires_sequential_nonces", lambda: False)()
         if sequential:
             return self._select_sequential_nonce(open_nonces, event_nonce)
 

@@ -178,6 +178,12 @@ class TestReputerSequentialNonces:
         use_case.submit.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_policy_is_resolved_once_per_cycle(self):
+        worker, use_case = _make_worker(open_nonces={1000, 1100})
+        await worker._maybe_submit_impl(worker._ctx)
+        use_case.requires_sequential_nonces.assert_called_once_with()
+
+    @pytest.mark.asyncio
     async def test_non_sequential_query_failure_still_submits_event_nonce(self):
         worker, use_case = _make_worker(
             open_nonces=set(), query_error=RuntimeError("rpc down"), sequential=False
