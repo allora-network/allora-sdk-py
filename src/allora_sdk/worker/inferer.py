@@ -112,7 +112,6 @@ class Inferer:
         # several open nonces can be submitted in the same cycle.
         return False
 
-
     async def initialize(self) -> bool:
         # Validate auto stake config
         await validate_autostake_config(

@@ -7,6 +7,7 @@ once, only the oldest may be submitted; a newer one must wait for it to close.
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,20 +15,38 @@ import pytest
 from allora_sdk.utils import Context
 from allora_sdk.worker.reputer import Reputer
 from allora_sdk.worker.types import AlreadySubmittedError
-from allora_sdk.worker.worker import AlloraWorker
+from allora_sdk.worker.worker import AlloraWorker, POLLS_PER_WINDOW
 
 
-def _make_worker(open_nonces, submit_result=None, query_error=None):
+def make_mock_use_case(sequential: bool) -> MagicMock:
+    """A mock use case whose nonce policy is explicit.
+
+    A bare MagicMock answers every method with another truthy mock, which
+    silently selects the sequential branch. Tests must choose the policy.
+    """
     use_case = MagicMock()
-    use_case.name.return_value = "reputer"
-    use_case.worker_is_whitelisted = AsyncMock(return_value=True)
-    use_case.requires_sequential_nonces.return_value = True
-    if query_error is not None:
-        use_case.get_unfulfilled_nonces = AsyncMock(side_effect=query_error)
-    else:
-        use_case.get_unfulfilled_nonces = AsyncMock(return_value=set(open_nonces))
-    use_case.submit = AsyncMock(return_value=submit_result or Exception("stop after submit"))
+    use_case.requires_sequential_nonces.return_value = sequential
+    return use_case
 
+
+class _UseCaseWithoutSequentialNonces:
+    """A third-party use case written before requires_sequential_nonces existed."""
+
+    def __init__(self, open_nonces, submit_result):
+        self._open_nonces = set(open_nonces)
+        self.submit = AsyncMock(return_value=submit_result)
+
+    def name(self) -> str:
+        return "third-party"
+
+    async def worker_is_whitelisted(self) -> bool:
+        return True
+
+    async def get_unfulfilled_nonces(self) -> set[int]:
+        return set(self._open_nonces)
+
+
+def _worker_for(use_case):
     client = MagicMock()
     client.bank.query.balance = AsyncMock(return_value=MagicMock(balance=MagicMock(amount="1000000000")))
     client.auth.query.account_info = AsyncMock(return_value=MagicMock(info=MagicMock(sequence=7)))
@@ -38,6 +57,18 @@ def _make_worker(open_nonces, submit_result=None, query_error=None):
     worker._chain_id = "allora-testnet-1"
     worker._ctx = Context()
     return worker, use_case
+
+
+def _make_worker(open_nonces, submit_result=None, query_error=None, *, sequential=True):
+    use_case = make_mock_use_case(sequential)
+    use_case.name.return_value = "reputer"
+    use_case.worker_is_whitelisted = AsyncMock(return_value=True)
+    if query_error is not None:
+        use_case.get_unfulfilled_nonces = AsyncMock(side_effect=query_error)
+    else:
+        use_case.get_unfulfilled_nonces = AsyncMock(return_value=set(open_nonces))
+    use_case.submit = AsyncMock(return_value=submit_result or Exception("stop after submit"))
+    return _worker_for(use_case)
 
 
 class TestReputerSequentialNonces:
@@ -55,6 +86,29 @@ class TestReputerSequentialNonces:
         use_case.submit.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_blocked_oldest_logs_once_then_warns(self, caplog):
+        worker, use_case = _make_worker(open_nonces={1000, 1100})
+        worker.submitted_nonces.add(1000)
+
+        with caplog.at_level(logging.INFO, logger="allora_sdk"):
+            for _ in range(2 * POLLS_PER_WINDOW + 2):
+                await worker._maybe_submit_impl(worker._ctx)
+
+        wait_infos = [
+            r for r in caplog.records
+            if r.levelno == logging.INFO and "waiting for nonce 1000 to close" in r.getMessage()
+        ]
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and "blocked on nonce 1000" in r.getMessage()
+        ]
+        assert len(wait_infos) == 1
+        assert len(warnings) == 1
+        assert "69" in warnings[0].getMessage()
+        assert str(2 * POLLS_PER_WINDOW + 1) in warnings[0].getMessage()
+        use_case.submit.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_newer_window_submitted_once_older_nonce_closed(self):
         worker, use_case = _make_worker(open_nonces={1100})
         worker.submitted_nonces.add(1000)
@@ -69,6 +123,15 @@ class TestReputerSequentialNonces:
         use_case.submit.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_stale_window_opened_event_does_not_suppress_current_oldest(self):
+        # The event was queued while an earlier submit held the lock; nonce
+        # 1000's window has closed since, and the query only reports 1100.
+        worker, use_case = _make_worker(open_nonces={1100})
+        worker.submitted_nonces.add(1000)
+        await worker._maybe_submit_impl(worker._ctx, nonce=1000)
+        assert [c.args[0] for c in use_case.submit.await_args_list] == [1100]
+
+    @pytest.mark.asyncio
     async def test_window_opened_event_submits_when_it_is_the_oldest(self):
         worker, use_case = _make_worker(open_nonces=set())
         await worker._maybe_submit_impl(worker._ctx, nonce=1100)
@@ -79,6 +142,14 @@ class TestReputerSequentialNonces:
         worker, use_case = _make_worker(open_nonces=set(), query_error=RuntimeError("rpc down"))
         await worker._maybe_submit_impl(worker._ctx, nonce=1100)
         use_case.submit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_non_sequential_query_failure_still_submits_event_nonce(self):
+        worker, use_case = _make_worker(
+            open_nonces=set(), query_error=RuntimeError("rpc down"), sequential=False
+        )
+        await worker._maybe_submit_impl(worker._ctx, nonce=1100)
+        assert [c.args[0] for c in use_case.submit.await_args_list] == [1100]
 
     @pytest.mark.asyncio
     async def test_given_up_oldest_nonce_blocks_newer_until_it_closes(self):
@@ -94,6 +165,15 @@ class TestReputerSequentialNonces:
         use_case.submit.reset_mock()
         await worker._maybe_submit_impl(worker._ctx)
         use_case.submit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_use_case_without_sequential_method_defaults_to_parallel(self):
+        use_case = _UseCaseWithoutSequentialNonces(
+            open_nonces={1000, 1100}, submit_result=Exception("stop after submit")
+        )
+        worker, use_case = _worker_for(use_case)
+        await worker._maybe_submit_impl(worker._ctx, nonce=1200)
+        assert [c.args[0] for c in use_case.submit.await_args_list] == [1000, 1100, 1200]
 
     def test_reputer_declares_sequential_nonces(self):
         reputer = Reputer(wallet=MagicMock(), client=MagicMock(), topic_id=69, reputer_fn=lambda ctx, v: 0.0)

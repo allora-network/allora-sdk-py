@@ -36,7 +36,10 @@ class UseCase(Protocol[WindowOpenedEvent, UseCaseReturnType]):
     def requires_sequential_nonces(self) -> bool:
         """True when a nonce may only be submitted once every older nonce of
         the topic is closed. The worker then submits the oldest open nonce
-        alone and waits for it to close before moving to the next one."""
+        alone and waits for it to close before moving to the next one.
+
+        Custom use cases that omit this method are treated as False.
+        """
         ...
     async def initialize(self) -> bool: ...
     async def worker_is_whitelisted(self) -> bool: ...
