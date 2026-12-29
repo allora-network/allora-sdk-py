@@ -142,13 +142,14 @@ def test_newest_factory_params_are_last_so_positional_callers_are_unaffected(fac
         n for n, prm in inspect.signature(getattr(AlloraWorker, factory)).parameters.items()
         if prm.kind is prm.POSITIONAL_OR_KEYWORD
     ]
-    assert names[-4:] == [
+    assert names[-5:] == [
         "block_duration_secs",
         "submit_hold_timeout_secs",
         "max_retries",
         "shared_sequence",
+        "submission_jitter_secs",
     ], (
-        f"{factory} ends with {names[-4:]}; a mid-signature insertion rebinds positional callers"
+        f"{factory} ends with {names[-5:]}; a mid-signature insertion rebinds positional callers"
     )
 
 

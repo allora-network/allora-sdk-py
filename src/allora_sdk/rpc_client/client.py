@@ -10,6 +10,7 @@ provided it is given the appropriate configuration.
 """
 
 import asyncio
+import math
 import os
 import logging
 import time
@@ -104,6 +105,27 @@ def _env_number(name: str, cast: Callable[[str], Any]) -> Optional[Any]:
         raise ValueError(f"environment variable {name} must be {cast.__name__}, got {value!r}") from exc
 
 
+def resolve_submission_jitter_from_env(value: Optional[float] = None) -> float:
+    """Resolve the worker's opt-in submission jitter in seconds.
+
+    Explicit argument wins, then ``SUBMISSION_JITTER``, then 0 (off). The SDK
+    deliberately defaults to 0 so existing deployments keep their timing; the
+    Allora off-chain node defaults to 5 seconds. Non-finite and negative values
+    are rejected because either would make the sleep meaningless or, for a
+    negative timeout, fire immediately.
+    """
+    if value is None:
+        value = _env_number("SUBMISSION_JITTER", float)
+    if value is None:
+        return 0.0
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(
+            f"submission_jitter_secs must be a finite, non-negative number of seconds, got {value!r}"
+        )
+    return value
+
+
 def resolve_tx_settings_from_env(
     fee_granter: Optional[str] = None,
     max_fees: Optional[int] = None,
@@ -112,6 +134,7 @@ def resolve_tx_settings_from_env(
     base_gas: Optional[int] = None,
     simulate_gas_from_start: Optional[bool] = None,
     max_retries: Optional[int] = None,
+    submission_jitter_secs: Optional[float] = None,
 ) -> dict[str, Any]:
     """Fill any unset tx setting from the environment.
 
@@ -125,6 +148,10 @@ def resolve_tx_settings_from_env(
     explicit argument) are unset. Prefer the namespaced form in shared
     containers — another component's ``MAX_RETRIES`` (e.g. ``unlimited``) would
     otherwise fail client startup or silently change this SDK's retry budget.
+
+    ``submission_jitter_secs`` is worker-only (it is not an AlloraRPCClient
+    setting), but it is resolved here so the worker factories get the same
+    explicit-argument-over-env semantics as the tx knobs.
     """
     if fee_granter is None:
         # Blank is unset, matching _env_number/_env_bool: a k8s manifest that
@@ -147,6 +174,7 @@ def resolve_tx_settings_from_env(
         max_retries = _env_number("ALLORA_MAX_RETRIES", int)
         if max_retries is None:
             max_retries = _env_number("MAX_RETRIES", int)
+    submission_jitter_secs = resolve_submission_jitter_from_env(submission_jitter_secs)
     return {
         "fee_granter": fee_granter,
         "max_fees": max_fees,
@@ -155,6 +183,7 @@ def resolve_tx_settings_from_env(
         "base_gas": base_gas,
         "simulate_gas_from_start": simulate_gas_from_start,
         "max_retries": max_retries,
+        "submission_jitter_secs": submission_jitter_secs,
     }
 
 
@@ -456,17 +485,22 @@ class AlloraRPCClient:
             network = AlloraNetworkConfig.from_env()
         if wallet is None:
             wallet = AlloraWalletConfig.from_env()
+        tx_settings = resolve_tx_settings_from_env(
+            fee_granter=fee_granter,
+            max_fees=max_fees,
+            account_sequence_retry_delay=account_sequence_retry_delay,
+            gas_adjustment=gas_adjustment,
+            base_gas=base_gas,
+            simulate_gas_from_start=simulate_gas_from_start,
+            max_retries=max_retries,
+        )
+        # Submission jitter belongs to AlloraWorker, not the RPC client. The
+        # resolver includes it for the worker factories' env semantics; drop it
+        # here so it is not passed to the client constructor.
+        tx_settings.pop("submission_jitter_secs", None)
         return cls(
             network=network,
             wallet=wallet,
             debug=debug,
-            **resolve_tx_settings_from_env(
-                fee_granter=fee_granter,
-                max_fees=max_fees,
-                account_sequence_retry_delay=account_sequence_retry_delay,
-                gas_adjustment=gas_adjustment,
-                base_gas=base_gas,
-                simulate_gas_from_start=simulate_gas_from_start,
-                max_retries=max_retries,
-            ),
+            **tx_settings,
         )

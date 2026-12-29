@@ -156,8 +156,24 @@ inference_worker = AlloraWorker.inferer(
     # Optional sanity check (default: enabled, 60s throttle)
     # sanity_check=SanityCheckConfig(enabled=False),  # disable
     # sanity_check=SanityCheckConfig(throttle_interval_seconds=30.0),
+
+    # Opt-in random delay before the first submission for each nonce, in
+    # seconds. Processes subscribed to the same topic all wake on the same
+    # window-open event; a uniform draw in [0, submission_jitter_secs) spreads
+    # their simulations and broadcasts instead of hitting the mempool at once.
+    # The draw is capped at the remaining submission window and the wait is
+    # aborted on shutdown. The SDK default is 0 (off) to preserve existing
+    # timing; the Allora off-chain node defaults to 5 seconds. Falls back to
+    # $SUBMISSION_JITTER when the argument is None.
+    # submission_jitter_secs=5.0,
 )
 ```
+
+`submission_jitter_secs` is applied once per nonce, before the payload is
+built, and only on the first submission path that reaches the nonce (websocket
+event or polling fallback). Transaction-level broadcast retries are not
+delayed. Set `SUBMISSION_JITTER` in the environment instead of passing the
+argument if you prefer; an explicit argument always wins.
 
 ### Reputer Configuration
 

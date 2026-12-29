@@ -9,6 +9,7 @@ across different execution environments (shell, Jupyter, CoLab).
 import asyncio
 import contextvars
 import os
+import random
 import signal
 import sys
 import time
@@ -18,6 +19,7 @@ import logging
 from typing import Any, Generic, Optional, AsyncIterator, TypeVar
 
 from allora_sdk.rpc_client.protos.cosmos.bank.v1beta1 import QueryBalanceRequest
+from allora_sdk.rpc_client.protos.cosmos.base.tendermint.v1beta1 import GetLatestBlockRequest
 import async_timeout
 
 from allora_sdk.rpc_client.protos.emissions.v10 import (
@@ -29,7 +31,11 @@ from allora_sdk.rpc_client.protos.emissions.v10 import (
     EventWorkerSubmissionWindowOpened,
 )
 from allora_sdk.rpc_client.protos.emissions.v9 import InputValueBundle
-from allora_sdk.rpc_client.client import AlloraRPCClient, resolve_tx_settings_from_env
+from allora_sdk.rpc_client.client import (
+    AlloraRPCClient,
+    resolve_submission_jitter_from_env,
+    resolve_tx_settings_from_env,
+)
 from allora_sdk.rpc_client.client_websocket_events import EventAttributeCondition
 from allora_sdk.rpc_client.compat import epoch_nonce
 from allora_sdk.rpc_client.config import TESTNET_CHAIN_ID, AlloraNetworkConfig, AlloraWalletConfig
@@ -80,6 +86,12 @@ MIN_POLLING_INTERVAL_SECS = 5
 # blocks) into a polling cadence. An estimate is sufficient here: it selects a
 # polling rate, it does not gate any submission.
 DEFAULT_BLOCK_DURATION_SECS = 6.0
+
+# Opt-in random delay before the first submission for a nonce, spread across
+# processes that all wake on the same window-open event. The SDK default is 0
+# (off) so existing deployments keep their timing; the Allora off-chain node
+# defaults to 5 seconds.
+DEFAULT_SUBMISSION_JITTER_SECS = 0.0
 
 # Default per-cycle cap for inferer/forecaster unfulfilled nonce processing.
 DEFAULT_MAX_UNFULFILLED_WORKER_NONCES = 10
@@ -143,6 +155,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         submit_hold_timeout_secs: float = DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS,
         max_retries: Optional[int] = None,
         shared_sequence: Optional[SharedAccountSequence] = None,
+        submission_jitter_secs: Optional[float] = None,
     ):
         """
         Create an AlloraWorker configured as an inferer.
@@ -173,24 +186,31 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             gas_adjustment: Safety multiplier applied to gas estimates (default 1.2)
             base_gas: Optional gas limit used when gas is not simulated
             simulate_gas_from_start: Simulate gas before the first submission attempt (default True)
+            submission_jitter_secs: Optional random delay in seconds before the first
+                submission for each nonce (defaults to $SUBMISSION_JITTER, else 0/off).
+                The Allora off-chain node defaults to 5s; the SDK stays opt-in.
 
         Returns:
             An instance of AlloraWorker configured as an inferer
         """
         wallet_initialized = init_worker_wallet(wallet)
+        tx_settings = resolve_tx_settings_from_env(
+            fee_granter=fee_granter,
+            max_fees=max_fees,
+            account_sequence_retry_delay=account_sequence_retry_delay,
+            gas_adjustment=gas_adjustment,
+            base_gas=base_gas,
+            simulate_gas_from_start=simulate_gas_from_start,
+            max_retries=max_retries,
+            submission_jitter_secs=submission_jitter_secs,
+        )
+        # Jitter is a worker concern, not an RPC-client setting.
+        resolved_jitter = tx_settings.pop("submission_jitter_secs")
         client = AlloraRPCClient(
             wallet=AlloraWalletConfig(wallet=wallet_initialized),
             network=network,
             debug=debug,
-            **resolve_tx_settings_from_env(
-                fee_granter=fee_granter,
-                max_fees=max_fees,
-                account_sequence_retry_delay=account_sequence_retry_delay,
-                gas_adjustment=gas_adjustment,
-                base_gas=base_gas,
-                simulate_gas_from_start=simulate_gas_from_start,
-                max_retries=max_retries,
-            ),
+            **tx_settings,
         )
         return AlloraWorker[EventWorkerSubmissionWindowOpened, TInfererRunFnResult](
             use_case=Inferer(
@@ -215,6 +235,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             debug=debug,
             show_banner=show_banner,
             shared_sequence=shared_sequence,
+            submission_jitter_secs=resolved_jitter,
         )
 
     @classmethod
@@ -242,6 +263,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         submit_hold_timeout_secs: float = DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS,
         max_retries: Optional[int] = None,
         shared_sequence: Optional[SharedAccountSequence] = None,
+        submission_jitter_secs: Optional[float] = None,
     ) -> "AlloraWorker[EventReputerSubmissionWindowOpened, InputValueBundle]":
         """
         Create an AlloraWorker configured as a reputer.
@@ -271,6 +293,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             gas_adjustment: Safety multiplier applied to gas estimates (default 1.2)
             base_gas: Optional gas limit used when gas is not simulated
             simulate_gas_from_start: Simulate gas before the first submission attempt (default True)
+            submission_jitter_secs: Optional random delay in seconds before the first
+                submission for each nonce (defaults to $SUBMISSION_JITTER, else 0/off).
+                The Allora off-chain node defaults to 5s; the SDK stays opt-in.
 
         Returns:
             An instance of AlloraWorker configured as a reputer
@@ -280,19 +305,23 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                                         is not supported by the SDK's default implementations.
         """
         wallet_initialized = init_worker_wallet(wallet)
+        tx_settings = resolve_tx_settings_from_env(
+            fee_granter=fee_granter,
+            max_fees=max_fees,
+            account_sequence_retry_delay=account_sequence_retry_delay,
+            gas_adjustment=gas_adjustment,
+            base_gas=base_gas,
+            simulate_gas_from_start=simulate_gas_from_start,
+            max_retries=max_retries,
+            submission_jitter_secs=submission_jitter_secs,
+        )
+        # Jitter is a worker concern, not an RPC-client setting.
+        resolved_jitter = tx_settings.pop("submission_jitter_secs")
         client = AlloraRPCClient(
             wallet=AlloraWalletConfig(wallet=wallet_initialized),
             network=network,
             debug=debug,
-            **resolve_tx_settings_from_env(
-                fee_granter=fee_granter,
-                max_fees=max_fees,
-                account_sequence_retry_delay=account_sequence_retry_delay,
-                gas_adjustment=gas_adjustment,
-                base_gas=base_gas,
-                simulate_gas_from_start=simulate_gas_from_start,
-                max_retries=max_retries,
-            ),
+            **tx_settings,
         )
         return AlloraWorker[EventReputerSubmissionWindowOpened, InputValueBundle](
             use_case=Reputer(
@@ -316,6 +345,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             debug=debug,
             show_banner=show_banner,
             shared_sequence=shared_sequence,
+            submission_jitter_secs=resolved_jitter,
         )
 
     @classmethod
@@ -343,6 +373,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         submit_hold_timeout_secs: float = DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS,
         max_retries: Optional[int] = None,
         shared_sequence: Optional[SharedAccountSequence] = None,
+        submission_jitter_secs: Optional[float] = None,
     ) -> "AlloraWorker[EventWorkerSubmissionWindowOpened, TForecasterRunFnResult]":
         """
         Create an AlloraWorker configured as a forecaster.
@@ -374,24 +405,31 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             gas_adjustment: Safety multiplier applied to gas estimates (default 1.2)
             base_gas: Optional gas limit used when gas is not simulated
             simulate_gas_from_start: Simulate gas before the first submission attempt (default True)
+            submission_jitter_secs: Optional random delay in seconds before the first
+                submission for each nonce (defaults to $SUBMISSION_JITTER, else 0/off).
+                The Allora off-chain node defaults to 5s; the SDK stays opt-in.
 
         Returns:
             An instance of AlloraWorker configured as a forecaster
         """
         wallet_initialized = init_worker_wallet(wallet)
+        tx_settings = resolve_tx_settings_from_env(
+            fee_granter=fee_granter,
+            max_fees=max_fees,
+            account_sequence_retry_delay=account_sequence_retry_delay,
+            gas_adjustment=gas_adjustment,
+            base_gas=base_gas,
+            simulate_gas_from_start=simulate_gas_from_start,
+            max_retries=max_retries,
+            submission_jitter_secs=submission_jitter_secs,
+        )
+        # Jitter is a worker concern, not an RPC-client setting.
+        resolved_jitter = tx_settings.pop("submission_jitter_secs")
         client = AlloraRPCClient(
             wallet=AlloraWalletConfig(wallet=wallet_initialized),
             network=network,
             debug=debug,
-            **resolve_tx_settings_from_env(
-                fee_granter=fee_granter,
-                max_fees=max_fees,
-                account_sequence_retry_delay=account_sequence_retry_delay,
-                gas_adjustment=gas_adjustment,
-                base_gas=base_gas,
-                simulate_gas_from_start=simulate_gas_from_start,
-                max_retries=max_retries,
-            ),
+            **tx_settings,
         )
         return AlloraWorker[EventWorkerSubmissionWindowOpened, TForecasterRunFnResult](
             use_case=Forecaster(
@@ -415,6 +453,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             debug=debug,
             show_banner=show_banner,
             shared_sequence=shared_sequence,
+            submission_jitter_secs=resolved_jitter,
         )
 
 
@@ -434,6 +473,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         block_duration_secs: float = DEFAULT_BLOCK_DURATION_SECS,
         submit_hold_timeout_secs: float = DEFAULT_SUBMIT_HOLD_TIMEOUT_SECS,
         shared_sequence: Optional[SharedAccountSequence] = None,
+        submission_jitter_secs: Optional[float] = None,
     ) -> None:
         """
         Initialize the Allora worker.
@@ -455,6 +495,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             lock: if multiple AlloraWorkers are using the same address, pass the same asyncio.Lock to all of them to avoid account sequence issues
             shared_sequence: Optional shared next-sequence hint bound onto each worker's TxManager (requires the same ``lock``; same object for all same-wallet workers)
             submit_hold_timeout_secs: Cap on one submission cycle while holding the lock, including user predict/loss code
+            submission_jitter_secs: Optional random delay in seconds before the first
+                submission for each nonce. Explicit argument wins, then
+                $SUBMISSION_JITTER, else 0 (off). The draw is capped at the
+                remaining submission window and aborted on shutdown.
             debug: Enable debug logging
         """
         if use_case is None:
@@ -511,10 +555,18 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         )
         self.block_duration_secs = block_duration_secs
         self.submit_hold_timeout_secs = submit_hold_timeout_secs
+        self.submission_jitter_secs = resolve_submission_jitter_from_env(submission_jitter_secs)
+        # Set from the topic when it loads; 0 means unknown. Used only to cap
+        # the jitter draw at the remaining submission window.
+        self._submission_window_blocks = 0
         self.max_unfulfilled_nonces = max(1, max_unfulfilled_nonces)
         self.show_banner = show_banner
 
         self.submitted_nonces = TimestampOrderedSet()
+        # Nonces that have already taken their one jitter sleep. Separate from
+        # submitted_nonces because a nonce can stay open after a timeout and
+        # must not sleep again on the recovery path.
+        self._jittered_nonces = TimestampOrderedSet()
         # True when the caller supplied a lock (multi-worker same-wallet). A
         # private per-worker lock does not need to serialize autostake.
         self._external_submit_lock = lock is not None
@@ -683,6 +735,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             logger.warning(f"Could not read topic {self.topic_id}: {e}")
 
 
+        window_blocks = int(getattr(topic, "worker_submission_window", 0) or 0) if topic else 0
+        # Retained for the submission-jitter cap, which uses the same window.
+        self._submission_window_blocks = window_blocks
+
         if self._explicit_polling_interval is not None:
             logger.info(
                 f"Polling every {self.polling_interval}s for topic {self.topic_id} "
@@ -692,8 +748,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             # _ensure_initialized returns early and never retries the fetch.
             self._polling_interval_derived = topic is not None
             return topic
-
-        window_blocks = int(getattr(topic, "worker_submission_window", 0) or 0) if topic else 0
 
         if window_blocks <= 0:
             logger.warning(
@@ -1220,7 +1274,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return
 
         try:
-            await self._maybe_submit(ctx, nonce)
+            await self._maybe_submit(ctx, nonce, height)
         except Exception as e:
             logger.error(f"Error handling event: {e}")
 
@@ -1304,7 +1358,99 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                     f"{self.submit_hold_timeout_secs}s while holding submit lock; abandoned"
                 )
 
-    async def _maybe_submit(self, ctx: Context, nonce: Optional[int] = None):
+    async def _current_block_height(self) -> Optional[int]:
+        """Latest committed block height, or None when it cannot be read."""
+        try:
+            resp = await self.client.tendermint.query.get_latest_block(GetLatestBlockRequest())
+            block = resp.sdk_block or resp.block
+            if block is None or block.header is None:
+                return None
+            return int(block.header.height)
+        except Exception as exc:
+            logger.debug(f"Could not read latest block height for submission jitter: {exc}")
+            return None
+
+    async def _submission_jitter_delay(self, nonce: int, height: Optional[int]) -> float:
+        """Draw this nonce's jitter sleep, capped at the remaining window.
+
+        Returns 0 when the window is closed, so the caller submits immediately.
+        When the window or current height is unknown, falls back to the node's
+        uncapped behaviour rather than refusing to jitter.
+        """
+        cap = self.submission_jitter_secs
+        if cap <= 0:
+            return 0.0
+
+        window_blocks = self._submission_window_blocks
+        if window_blocks > 0:
+            if height is None:
+                height = await self._current_block_height()
+            if height is not None:
+                blocks_left = max(0, nonce + window_blocks - height)
+                cap = min(cap, blocks_left * self.block_duration_secs)
+
+        if cap <= 0:
+            return 0.0
+        return random.uniform(0.0, cap)
+
+    async def _sleep_for_jitter(self, ctx: Context, delay: float) -> bool:
+        """Sleep ``delay`` seconds unless ``ctx`` is cancelled first.
+
+        Returns True when the full delay elapsed, False when the worker was
+        cancelled. The cancellation event is raced against the timer so
+        shutdown does not wait out a jitter draw.
+        """
+        if delay <= 0:
+            return not ctx.is_cancelled()
+
+        sleeper = asyncio.create_task(asyncio.sleep(delay))
+        cancelled = asyncio.create_task(ctx.wait_for_cancellation())
+        try:
+            await asyncio.wait(
+                {sleeper, cancelled},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (sleeper, cancelled):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(sleeper, cancelled, return_exceptions=True)
+        return not ctx.is_cancelled()
+
+    async def _apply_submission_jitter(
+        self,
+        ctx: Context,
+        nonce: int,
+        height: Optional[int] = None,
+    ) -> bool:
+        """Take this nonce's one jitter sleep before payload construction.
+
+        Whichever submission path (window event or polling) reaches a nonce
+        first takes the sleep; the other path sees the nonce in
+        ``_jittered_nonces`` and submits without sleeping again. Returns False
+        when the worker is cancelled during the wait, in which case the caller
+        must not submit.
+        """
+        if self.submission_jitter_secs <= 0 or nonce in self._jittered_nonces:
+            return True
+        self._jittered_nonces.add(nonce)
+
+        delay = await self._submission_jitter_delay(nonce, height)
+        if delay <= 0:
+            return not ctx.is_cancelled()
+
+        logger.info(
+            f"   Submission jitter: sleeping {delay:.2f}s before nonce {nonce} "
+            f"(topic={self.topic_id})"
+        )
+        return await self._sleep_for_jitter(ctx, delay)
+
+    async def _maybe_submit(
+        self,
+        ctx: Context,
+        nonce: Optional[int] = None,
+        height: Optional[int] = None,
+    ):
         await self._ensure_initialized()
 
         if ctx.is_cancelled():
@@ -1314,7 +1460,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             hold = async_timeout.timeout(self.submit_hold_timeout_secs)
             try:
                 async with hold:
-                    await self._maybe_submit_impl(ctx, nonce)
+                    await self._maybe_submit_impl(ctx, nonce, height)
             except asyncio.TimeoutError:
                 # gRPC deadlines are also TimeoutError; only swallow our own.
                 if not hold.expired:
@@ -1323,10 +1469,17 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                     f"❌ Submission for topic {self.topic_id} exceeded {self.submit_hold_timeout_secs}s; abandoned"
                 )
 
-    async def _maybe_submit_impl(self, ctx: Context, nonce: Optional[int] = None):
+    async def _maybe_submit_impl(
+        self,
+        ctx: Context,
+        nonce: Optional[int] = None,
+        height: Optional[int] = None,
+    ):
         """Core submission logic; must be called while holding _submit_lock."""
         if ctx.is_cancelled():
             return
+
+        self._jittered_nonces.prune_older_than(24 * 60 * 60)
 
         can_submit = await self.use_case.worker_is_whitelisted()
         if not can_submit:
@@ -1478,6 +1631,12 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
 
         for nonce in new_nonces:
             if not self._ctx or self._ctx.is_cancelled():
+                break
+
+            # One jitter sleep per nonce, before the payload is built. The
+            # polling and websocket paths share this gate, so whichever gets
+            # here first takes the sleep and the other does not repeat it.
+            if not await self._apply_submission_jitter(ctx, nonce, height):
                 break
 
             # TxManager resolves the account sequence at build time (and
