@@ -143,6 +143,45 @@ class TestReputerSequentialNonces:
         use_case.submit.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "interruption",
+        [
+            pytest.param({"return_value": set()}, id="no-open-nonces"),
+            pytest.param({"return_value": {1000}}, id="no-newer-nonce"),
+            pytest.param({"return_value": {900, 1000, 1100}}, id="unhandled-oldest-submitted"),
+            pytest.param({"side_effect": RuntimeError("rpc down")}, id="query-failed"),
+        ],
+    )
+    async def test_interrupted_wait_starts_a_new_blocking_episode(self, interruption, caplog):
+        worker, use_case = _make_worker(open_nonces={1000, 1100})
+        worker.submitted_nonces.add(1000)
+        blocked_query = use_case.get_unfulfilled_nonces
+
+        async def run_blocked_cycles(count: int) -> int:
+            """Run blocked cycles and return how many stall warnings they logged."""
+            caplog.clear()
+            use_case.get_unfulfilled_nonces = blocked_query
+            for _ in range(count):
+                await worker._maybe_submit_impl(worker._ctx)
+            return sum("blocked on nonce 1000" in r.getMessage() for r in caplog.records)
+
+        async def interrupt() -> None:
+            use_case.get_unfulfilled_nonces = AsyncMock(**interruption)
+            await worker._maybe_submit_impl(worker._ctx)
+            worker.submitted_nonces.discard(900)
+
+        threshold = 2 * POLLS_PER_WINDOW + 1
+        with caplog.at_level(logging.INFO, logger="allora_sdk"):
+            assert await run_blocked_cycles(threshold - 1) == 0
+            await interrupt()
+            # The earlier cycles must not count towards this episode.
+            assert await run_blocked_cycles(threshold - 1) == 0
+            assert await run_blocked_cycles(1) == 1
+            await interrupt()
+            # The earlier warning must not suppress this episode's own.
+            assert await run_blocked_cycles(threshold) == 1
+
+    @pytest.mark.asyncio
     async def test_newer_window_submitted_once_older_nonce_closed(self):
         worker, use_case = _make_worker(open_nonces={1100})
         worker.submitted_nonces.add(1000)

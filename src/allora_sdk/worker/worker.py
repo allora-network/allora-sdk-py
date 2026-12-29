@@ -520,11 +520,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
 
         self.submitted_nonces = TimestampOrderedSet()
         # Sequential-nonce wait state: the oldest nonce currently blocking
-        # newer submissions, how many consecutive cycles it has blocked, and
-        # whether the stall WARNING has already fired for this episode.
+        # newer submissions and how many consecutive cycles it has blocked.
         self._blocked_nonce: Optional[int] = None
         self._blocked_cycles = 0
-        self._blocked_warning_emitted = False
         # True when the caller supplied a lock (multi-worker same-wallet). A
         # private per-worker lock does not need to serialize autostake.
         self._external_submit_lock = lock is not None
@@ -1365,6 +1363,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 # older one is still open, and submitting a newer nonce past
                 # an open older one loses the submission. Wait for the next cycle.
                 logger.warning(f"   Skipping this cycle for topic {self.topic_id}: open nonces unknown")
+                self._reset_blocked_nonce()
                 return
             # A failed query leaves the open set unknown, but a non-sequential
             # use case can still process the event nonce on its own. A
@@ -1494,7 +1493,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             # there. Precomputing base_sequence + i here goes stale whenever an
             # earlier submission ends without consuming a sequence.
             logger.info(f"👉 Found new nonce {nonce} for topic {self.topic_id}, submitting...")
-            self._reset_blocked_nonce()
             await submit(nonce, None)
 
 
@@ -1516,6 +1514,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         (or given up on) nothing is submitted until it closes, even when newer
         windows are open, because a newer submission made while an older nonce
         is open is consumed and discarded by the older nonce's close.
+
+        Every outcome other than "newer nonces are blocked" ends the current
+        blocking episode, so its cycle count only spans consecutive cycles.
         """
         candidates = set(open_nonces)
         # A closed window cannot reopen, so an event nonce older than every
@@ -1524,39 +1525,40 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if event_nonce is not None and not (open_nonces and event_nonce < min(open_nonces)):
             candidates.add(event_nonce)
         if not candidates:
+            self._reset_blocked_nonce()
             return set()
 
         oldest = min(candidates)
         if oldest not in self.submitted_nonces:
+            self._reset_blocked_nonce()
             return {oldest}
 
         newer = sorted(n for n in candidates if n > oldest)
         if not newer:
+            self._reset_blocked_nonce()
             return set()
 
         if oldest != self._blocked_nonce:
             self._blocked_nonce = oldest
             self._blocked_cycles = 0
-            self._blocked_warning_emitted = False
             logger.info(
                 f"   Topic {self.topic_id}: waiting for nonce {oldest} to close before submitting {newer}"
             )
         self._blocked_cycles += 1
 
-        if self._blocked_cycles > 2 * POLLS_PER_WINDOW and not self._blocked_warning_emitted:
+        if self._blocked_cycles == 2 * POLLS_PER_WINDOW + 1:
             logger.warning(
                 f"   Topic {self.topic_id}: blocked on nonce {oldest} for "
                 f"{self._blocked_cycles} consecutive cycles; newer nonces {newer} "
                 f"cannot be submitted until it closes"
             )
-            self._blocked_warning_emitted = True
         return set()
 
 
     def _reset_blocked_nonce(self) -> None:
+        """End the current blocking episode, if any."""
         self._blocked_nonce = None
         self._blocked_cycles = 0
-        self._blocked_warning_emitted = False
 
 
     async def _cleanup(self, ctx: Context):
