@@ -8,13 +8,22 @@ once, only the oldest may be submitted; a newer one must wait for it to close.
 from __future__ import annotations
 
 import logging
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from allora_sdk.rpc_client.protos.emissions.v10 import EventWorkerSubmissionWindowOpened
+from allora_sdk.rpc_client.tx_manager import TxError
 from allora_sdk.utils import Context
 from allora_sdk.worker.reputer import Reputer
-from allora_sdk.worker.types import AlreadySubmittedError
+from allora_sdk.worker.types import (
+    AlreadySubmittedError,
+    SupportsSequentialNonces,
+    UseCase,
+    WorkerResult,
+    use_case_requires_sequential_nonces,
+)
 from allora_sdk.worker.worker import AlloraWorker, POLLS_PER_WINDOW
 
 
@@ -32,18 +41,43 @@ def make_mock_use_case(sequential: bool) -> MagicMock:
 class _UseCaseWithoutSequentialNonces:
     """A third-party use case written before requires_sequential_nonces existed."""
 
-    def __init__(self, open_nonces, submit_result):
+    def __init__(self, open_nonces: set[int], submit_result: Exception) -> None:
         self._open_nonces = set(open_nonces)
-        self.submit = AsyncMock(return_value=submit_result)
+        self._submit_result = submit_result
+        self.submitted: list[int] = []
 
     def name(self) -> str:
         return "third-party"
+
+    def submission_window_event_type(self) -> type[EventWorkerSubmissionWindowOpened]:
+        return EventWorkerSubmissionWindowOpened
+
+    async def initialize(self) -> bool:
+        return True
 
     async def worker_is_whitelisted(self) -> bool:
         return True
 
     async def get_unfulfilled_nonces(self) -> set[int]:
         return set(self._open_nonces)
+
+    async def submit(self, nonce: int, account_seq: int | None) -> WorkerResult[float] | TxError | Exception:
+        self.submitted.append(nonce)
+        return self._submit_result
+
+
+# Checked by mypy: the base protocol must not demand the optional capability.
+_legacy_implements: type[UseCase[EventWorkerSubmissionWindowOpened, float]] = _UseCaseWithoutSequentialNonces
+
+
+class _DelegatingUseCase:
+    """A wrapper that forwards everything to the use case it decorates."""
+
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 def _worker_for(use_case):
@@ -173,7 +207,29 @@ class TestReputerSequentialNonces:
         )
         worker, use_case = _worker_for(use_case)
         await worker._maybe_submit_impl(worker._ctx, nonce=1200)
-        assert [c.args[0] for c in use_case.submit.await_args_list] == [1000, 1100, 1200]
+        assert use_case.submitted == [1000, 1100, 1200]
+
+    @pytest.mark.asyncio
+    async def test_typed_legacy_use_case_works_through_the_worker(self) -> None:
+        legacy = _UseCaseWithoutSequentialNonces(
+            open_nonces={1000, 1100}, submit_result=Exception("stop after submit")
+        )
+        use_case: UseCase[EventWorkerSubmissionWindowOpened, float] = legacy
+        assert not isinstance(use_case, SupportsSequentialNonces)
+        assert use_case_requires_sequential_nonces(use_case) is False
+
+        client = MagicMock()
+        client.network = MagicMock(faucet_url=None, forge_url=None)
+        worker = AlloraWorker(use_case=use_case, client=client, address="allo1test", topic_id=69)
+        worker._initialized = True
+        ctx = worker._ctx = Context()
+
+        await worker._maybe_submit(ctx)
+        assert legacy.submitted == [1000, 1100]
+
+    def test_delegating_wrapper_keeps_the_wrapped_policy(self):
+        reputer = Reputer(wallet=MagicMock(), client=MagicMock(), topic_id=69, reputer_fn=lambda ctx, v: 0.0)
+        assert use_case_requires_sequential_nonces(_DelegatingUseCase(reputer)) is True
 
     def test_reputer_declares_sequential_nonces(self):
         reputer = Reputer(wallet=MagicMock(), client=MagicMock(), topic_id=69, reputer_fn=lambda ctx, v: 0.0)

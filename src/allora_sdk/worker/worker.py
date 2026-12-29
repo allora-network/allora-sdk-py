@@ -59,6 +59,7 @@ from allora_sdk.worker.types import (
     UseCase,
     WorkerNotWhitelistedError,
     WorkerResult,
+    use_case_requires_sequential_nonces,
 )
 from allora_sdk.rpc_client.compat import PermissionQueryUnavailable
 from allora_sdk.worker.sequence import SharedAccountSequence
@@ -1353,9 +1354,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             self.stop()
             return
 
-        # Third-party use cases written before this method existed keep the
-        # non-sequential behaviour they had then.
-        sequential = getattr(self.use_case, "requires_sequential_nonces", lambda: False)()
+        sequential = use_case_requires_sequential_nonces(self.use_case)
 
         try:
             nonces = await self.use_case.get_unfulfilled_nonces()

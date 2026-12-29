@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Reputers now submit open nonces one at a time, oldest first. The chain keeps a single loss bundle per (topic, reputer) with no nonce in the key, and closing a nonce consumes and wipes that slot, so a newer bundle submitted during an overlap is discarded and cannot be resubmitted. The reputer waits for the oldest open nonce to close before submitting the next one. Custom `UseCase` implementations that omit `requires_sequential_nonces()` keep the previous parallel submission behaviour.
+- Reputers now submit open nonces one at a time, oldest first. The chain keeps a single loss bundle per (topic, reputer) with no nonce in the key, and closing a nonce consumes and wipes that slot, so a newer bundle submitted during an overlap is discarded and cannot be resubmitted. The reputer waits for the oldest open nonce to close before submitting the next one. Custom `UseCase` implementations that omit `requires_sequential_nonces()` (the optional `SupportsSequentialNonces` protocol) keep the previous parallel submission behaviour.
 
 ## v1.8.0
 
