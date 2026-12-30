@@ -40,6 +40,7 @@ def _worker(fail_times: int = 0):
     w._optional_steps_running = False
     w._optional_steps_attempted = False
     w._startup_retry_task = None
+    w._jitter_tasks = set()
     w._faucet_task = None
     w._faucet_not_before = 0.0
     w._faucet_disabled = False

@@ -567,6 +567,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         self._external_submit_lock = lock is not None
         self._submit_lock = lock if lock is not None else asyncio.Lock()
         self._autostake_tasks: set[asyncio.Task] = set()
+        # Window-event submissions detached from the websocket reader because
+        # they wait out a jitter first.
+        self._jitter_tasks: set[asyncio.Task] = set()
 
         setup_sdk_logging(debug=debug)
 
@@ -1237,6 +1240,12 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
 
 
     async def _handle_submission_window_opened_event(self, event: SubmissionWindowOpenEventType, height: int):
+        """Submit for a newly opened window of this worker's role.
+
+        The websocket event dispatcher ``await``s this callback, so a jittered
+        submission runs on a detached task: its wait must not stall the reader
+        (and every other subscription on that client).
+        """
         nonce = epoch_nonce(event, "nonce_block_height")
         if isinstance(event, EventWorkerSubmissionWindowOpened):
             logger.info(
@@ -1266,10 +1275,31 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if ctx is None or ctx.is_cancelled():
             return
 
+        if self.submission_jitter_secs > 0:
+            task = asyncio.create_task(
+                self._maybe_submit(ctx, nonce),
+                name=f"jitter-topic-{self.topic_id}-nonce-{nonce}",
+            )
+            self._jitter_tasks.add(task)
+            task.add_done_callback(self._jitter_task_done)
+            return
+
         try:
             await self._maybe_submit(ctx, nonce)
         except Exception as e:
             logger.error(f"Error handling event: {e}")
+
+    def _jitter_task_done(self, task: asyncio.Task) -> None:
+        """Untrack a finished jittered submission and log its failure, if any."""
+        self._jitter_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                f"❌ Jittered submission failed for topic {self.topic_id}: {exc}",
+                exc_info=exc,
+            )
 
     async def _handle_rewards_settled(self, event: EventRewardsSettled, block_height: int | None = None) -> None:
         """Serialize autostake submits with payload submits under the shared lock.
@@ -1780,10 +1810,15 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         # otherwise start a replacement that survives shutdown.
         self._shutting_down = True
 
-        # run(timeout=...) reaches cleanup without cancelling the context, and
-        # websocket callbacks are not cleanup tasks: cancelling here is what
-        # wakes one waiting out its jitter and stops it submitting.
+        # run(timeout=...) reaches cleanup without cancelling the context.
+        # Cancelling it also stops window events from starting new jitter tasks.
         ctx.cancel()
+
+        jitter_tasks = list(self._jitter_tasks)
+        for jitter_task in jitter_tasks:
+            jitter_task.cancel()
+        await asyncio.gather(*jitter_tasks, return_exceptions=True)
+        self._jitter_tasks.clear()
 
         # A detached startup retry outlives the worker otherwise: the faucet
         # step polls balance for minutes, so it would keep issuing network

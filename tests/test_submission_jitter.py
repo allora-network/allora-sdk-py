@@ -26,7 +26,7 @@ from allora_sdk.worker.forecaster import Forecaster
 from allora_sdk.worker.inferer import Inferer
 from allora_sdk.worker.reputer import Reputer
 from allora_sdk.worker.types import SupportsSubmissionDeadline, WorkerResult
-from allora_sdk.worker.worker import AlloraWorker
+from allora_sdk.worker.worker import AlloraWorker, EventWorkerSubmissionWindowOpened
 
 
 def _use_case_returning(result) -> MagicMock:
@@ -587,6 +587,77 @@ async def test_cleanup_during_jitter_wakes_the_sleeper_without_submitting(monkey
     use_case.submit.assert_not_awaited()
     assert 7 not in worker._jittered_nonces
     assert not worker._claimed_nonces
+
+
+def _window_opened(nonce: int) -> EventWorkerSubmissionWindowOpened:
+    return EventWorkerSubmissionWindowOpened(topic_id=1, nonce_block_height=nonce)
+
+
+def _event_worker(use_case, monkeypatch, submission_jitter_secs: float) -> AlloraWorker:
+    use_case.submission_window_event_type.return_value = EventWorkerSubmissionWindowOpened
+    worker = _worker(use_case, submission_jitter_secs=submission_jitter_secs)
+    _neutralize(worker, monkeypatch)
+    return worker
+
+
+@pytest.mark.asyncio
+async def test_window_event_does_not_block_the_reader_during_jitter(monkeypatch):
+    use_case, other_use_case = (_use_case_returning(_landed()) for _ in range(2))
+    worker = _event_worker(use_case, monkeypatch, submission_jitter_secs=5)
+    other = _event_worker(other_use_case, monkeypatch, submission_jitter_secs=0)
+    started, finish = _controlled_sleep(worker, monkeypatch)
+
+    # One reader awaits each callback in turn, as the event dispatcher does.
+    await asyncio.wait_for(
+        worker._handle_submission_window_opened_event(_window_opened(7), 7), timeout=1
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(
+        other._handle_submission_window_opened_event(_window_opened(7), 7), timeout=1
+    )
+    assert other_use_case.submit.await_count == 1
+    use_case.submit.assert_not_awaited()
+
+    (task,) = worker._jitter_tasks
+    finish.set()
+    await asyncio.wait_for(task, timeout=2)
+    assert use_case.submit.await_count == 1
+    assert not worker._jitter_tasks
+
+
+@pytest.mark.asyncio
+async def test_cleanup_drains_detached_jitter_tasks(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _event_worker(use_case, monkeypatch, submission_jitter_secs=5)
+    started, _ = _controlled_sleep(worker, monkeypatch)
+    ctx = worker._ctx
+
+    await worker._handle_submission_window_opened_event(_window_opened(7), 7)
+    await asyncio.wait_for(started.wait(), timeout=2)
+    (task,) = worker._jitter_tasks
+    await asyncio.wait_for(worker._cleanup(ctx), timeout=2)
+
+    assert task.cancelled()
+    assert not worker._jitter_tasks
+    assert not worker._claimed_nonces
+    use_case.submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_detached_jitter_failure_is_logged(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _event_worker(use_case, monkeypatch, submission_jitter_secs=5)
+    monkeypatch.setattr(worker, "_maybe_submit", AsyncMock(side_effect=TypeError("bug")))
+    log_error = MagicMock()
+    monkeypatch.setattr(worker_mod.logger, "error", log_error)
+
+    await worker._handle_submission_window_opened_event(_window_opened(7), 7)
+    (task,) = worker._jitter_tasks
+    await asyncio.wait({task}, timeout=2)
+    await asyncio.sleep(0)
+
+    assert not worker._jitter_tasks
+    assert "bug" in log_error.call_args.args[0]
 
 
 @pytest.mark.asyncio
