@@ -177,6 +177,12 @@ other workers sharing a wallet can submit in the meantime. Transaction-level
 broadcast retries are not delayed. Set `SUBMISSION_JITTER` in the environment
 instead of passing the argument if you prefer; an explicit argument always wins.
 
+Capping the delay at the submission window requires successful reads of both the
+topic's deadline metadata and the latest block height. If either is unavailable,
+the configured jitter is used without a window cap. Those lookups count against
+the delay: the whole jitter step takes at most `submission_jitter_secs`, and when
+that budget runs out the worker proceeds to submit immediately.
+
 ### Reputer Configuration
 
 Reputers evaluate inference quality by computing losses between ground truth and predictions. An simple reputer can be built with the SDK just as easily as an inference worker. The main difference, is that instead of the `run_model` callback we need to pass a `reputer_fn` which has the type `(context: RunContext, inference: dict[str, float]) -> float`. This function gets called once for each inference in the epoch (that is, the network inference, each individual worker's inference, and a few additional "one-out" inferences which the network uses for scoring). It is expected to obtain a ground truth value, compare it to the inference, and return a loss which is computed with the topic-defined loss function.
