@@ -180,8 +180,8 @@ instead of passing the argument if you prefer; an explicit argument always wins.
 Capping the delay at the submission window requires successful reads of both the
 topic's deadline metadata and the latest block height. If either is unavailable,
 the configured jitter is used without a window cap. Those lookups count against
-the delay: the whole jitter step takes at most `submission_jitter_secs`, and when
-that budget runs out the worker proceeds to submit immediately.
+the delay: the draw is limited to what they leave of `submission_jitter_secs`, and
+when that budget runs out the worker proceeds to submit immediately.
 
 ### Reputer Configuration
 

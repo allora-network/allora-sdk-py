@@ -1442,8 +1442,13 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return None
         return await resolve(nonce)
 
-    async def _plan_submission_jitter(self, nonce: int) -> JitterPlan:
+    async def _plan_submission_jitter(self, nonce: int, budget: float) -> JitterPlan:
         """Resolve the deadline and height once, and draw one jitter delay.
+
+        ``budget`` is the time in seconds for the lookups and the delay
+        together. The draw is capped at what the lookups leave of it: a larger
+        draw would be cut off at the end of the budget, so workers with slow
+        lookups would all submit at that same moment.
 
         ``SUBMISSION_JITTER_HEADROOM_BLOCKS`` are held back from the remaining
         window so the payload can still be built, broadcast and included.
@@ -1454,10 +1459,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
 
         The delay is 0 when no time is left beyond that headroom, so the caller
         submits immediately.
-        When the deadline or current height is unknown the draw is uncapped, in
-        [0, submission_jitter_secs], rather than refusing to jitter.
+        When the deadline or current height is unknown the draw has no window
+        cap, only the budget, rather than refusing to jitter.
         """
-        cap = self.submission_jitter_secs
+        loop = asyncio.get_running_loop()
+        budget_ends_at = loop.time() + budget
         latest_start_height: Optional[int] = None
         height: Optional[int] = None
 
@@ -1465,6 +1471,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if timeout_height is not None:
             latest_start_height = timeout_height - SUBMISSION_JITTER_HEADROOM_BLOCKS
             height = await self._current_block_height()
+
+        cap = min(self.submission_jitter_secs, max(0.0, budget_ends_at - loop.time()))
         if latest_start_height is not None and height is not None:
             cap = min(cap, max(0, latest_start_height - height) * self.block_duration_secs)
 
@@ -1518,9 +1526,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         except asyncio.TimeoutError:
             return None
 
-    async def _draw_and_wait_jitter(self, ctx: Context, nonce: int) -> bool:
-        """Plan this nonce's jitter and wait it out; False when cancelled."""
-        plan = await self._plan_submission_jitter(nonce)
+    async def _draw_and_wait_jitter(self, ctx: Context, nonce: int, budget: float) -> bool:
+        """Plan this nonce's jitter within ``budget`` seconds and wait it out; False when cancelled."""
+        plan = await self._plan_submission_jitter(nonce, budget)
         if plan.delay <= 0:
             return not ctx.is_cancelled()
 
@@ -1554,12 +1562,13 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if self.submission_jitter_secs <= 0 or nonce in self._jittered_nonces:
             return True
 
-        operation = asyncio.create_task(self._draw_and_wait_jitter(ctx, nonce))
+        budget = self.submission_jitter_secs
+        operation = asyncio.create_task(self._draw_and_wait_jitter(ctx, nonce, budget))
         cancellation = asyncio.create_task(ctx.wait_for_cancellation())
         try:
             done, _ = await asyncio.wait(
                 {operation, cancellation},
-                timeout=self.submission_jitter_secs,
+                timeout=budget,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:

@@ -181,7 +181,7 @@ async def test_positive_jitter_sleeps_once_per_nonce_and_not_on_retry(monkeypatc
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
 
-    assert delays == [5.0]
+    assert delays == [pytest.approx(5.0, abs=0.5)]
     assert use_case.submit.await_count == 2
 
 
@@ -275,7 +275,7 @@ async def test_worker_roles_cap_jitter_at_worker_window(role, monkeypatch):
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker.use_case.submission_timeout_height(1000) == 1010
-    assert (await worker._plan_submission_jitter(1000)).delay == 5.0
+    assert (await worker._plan_submission_jitter(1000, 60)).delay == 5.0
 
 
 @pytest.mark.asyncio
@@ -291,7 +291,7 @@ async def test_reputer_caps_jitter_at_reputer_window_not_worker_window(monkeypat
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker.use_case.submission_timeout_height(1000) == 1108
-    assert (await worker._plan_submission_jitter(1000)).delay == 6.0
+    assert (await worker._plan_submission_jitter(1000, 60)).delay == 6.0
 
 
 @pytest.mark.asyncio
@@ -303,7 +303,7 @@ async def test_unavailable_topic_metadata_leaves_jitter_uncapped(role, monkeypat
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker.use_case.submission_timeout_height(1000) is None
-    assert (await worker._plan_submission_jitter(1000)).delay == 5.0
+    assert (await worker._plan_submission_jitter(1000, 5)).delay == pytest.approx(5.0, abs=0.5)
 
 
 @pytest.mark.parametrize("role", ["inferer", "forecaster", "reputer"])
@@ -346,7 +346,7 @@ async def test_use_case_without_deadline_hook_draws_uncapped(monkeypatch):
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker._submission_timeout_height(1000) is None
-    assert (await worker._plan_submission_jitter(1000)).delay == 5.0
+    assert (await worker._plan_submission_jitter(1000, 5)).delay == pytest.approx(5.0, abs=0.5)
 
 
 @pytest.mark.asyncio
@@ -374,7 +374,7 @@ async def test_unknown_height_draws_uncapped(monkeypatch):
     )
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
-    assert (await worker._plan_submission_jitter(1000)).delay == 5.0
+    assert (await worker._plan_submission_jitter(1000, 5)).delay == pytest.approx(5.0, abs=0.5)
 
 
 @pytest.mark.asyncio
@@ -591,6 +591,43 @@ async def test_stalled_lookup_cannot_extend_the_jitter_budget(lookup):
     assert cancelled.is_set()
     # The jitter is spent, so a retry of this nonce must not wait again.
     assert 1000 in worker._jittered_nonces
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["deadline", "height"])
+async def test_slow_lookup_shrinks_the_draw_to_the_remaining_budget(lookup, monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=0.1)
+
+    async def deadline(_nonce):
+        await asyncio.sleep(0.05 if lookup == "deadline" else 0)
+        return 1100
+
+    async def current_height():
+        await asyncio.sleep(0.05 if lookup == "height" else 0)
+        return 1000
+
+    use_case.submission_timeout_height = deadline
+    monkeypatch.setattr(worker, "_current_block_height", current_height)
+    caps: list[float] = []
+
+    def draw(_low, high):
+        caps.append(high)
+        return high
+
+    monkeypatch.setattr(worker_mod.random, "uniform", draw)
+    loop = asyncio.get_running_loop()
+
+    started_at = loop.time()
+    assert await asyncio.wait_for(
+        worker._apply_submission_jitter(worker._ctx, 1000), timeout=2
+    )
+    elapsed = loop.time() - started_at
+
+    # The margins only absorb timer resolution and scheduling delay.
+    assert len(caps) == 1
+    assert 0 < caps[0] <= 0.055
+    assert elapsed < 0.15
 
 
 @pytest.mark.asyncio
