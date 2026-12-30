@@ -695,7 +695,7 @@ async def test_cleanup_cancels_in_flight_faucet_task_and_drains_worker_thread() 
         worker._spawn_faucet_top_up()
         await asyncio.wait_for(post_started.wait(), timeout=2.0)
 
-        ctx = _types.SimpleNamespace(cleanup=lambda: asyncio.sleep(0))
+        ctx = _types.SimpleNamespace(cancel=lambda: None, cleanup=lambda: asyncio.sleep(0))
         cleanup_task = asyncio.create_task(worker._cleanup(ctx))
         await asyncio.sleep(0.05)
 
@@ -733,7 +733,7 @@ async def test_faucet_top_up_is_not_spawned_during_shutdown() -> None:
     assert worker._faucet_task is None
 
     worker._shutting_down = False
-    ctx = _types.SimpleNamespace(cleanup=ctx_cleanup)
+    ctx = _types.SimpleNamespace(cancel=lambda: None, cleanup=ctx_cleanup)
     await asyncio.wait_for(worker._cleanup(ctx), timeout=2.0)
     assert not spawned_during_cleanup
     assert worker._faucet_task is None

@@ -334,6 +334,53 @@ def _controlled_sleep(worker: AlloraWorker, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cleanup_during_jitter_wakes_the_sleeper_without_submitting(monkeypatch):
+    # run(timeout=...) goes straight to _cleanup; nothing cancels ctx first.
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=3600)
+    _neutralize(worker, monkeypatch)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+    ctx = worker._ctx
+
+    task = asyncio.create_task(worker._maybe_submit(ctx, 7))
+    await asyncio.sleep(0.05)
+    assert 7 in worker._jittered_nonces
+    assert not task.done()
+
+    await asyncio.wait_for(worker._cleanup(ctx), timeout=2)
+    await asyncio.wait_for(task, timeout=2)
+
+    assert ctx.is_cancelled()
+    use_case.submit.assert_not_awaited()
+    assert not worker._claimed_nonces
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", ["cancel_context", "shutting_down_flag"])
+async def test_shutdown_while_waiting_for_lock_does_not_submit(shutdown, monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=5)
+    _neutralize(worker, monkeypatch)
+    started, finish = _controlled_sleep(worker, monkeypatch)
+
+    task = asyncio.create_task(worker._maybe_submit(worker._ctx, 7))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(worker._submit_lock.acquire(), timeout=1)
+    finish.set()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+
+    if shutdown == "cancel_context":
+        worker._ctx.cancel()
+    else:
+        worker._shutting_down = True
+    worker._submit_lock.release()
+    await asyncio.wait_for(task, timeout=2)
+
+    use_case.submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_submit_lock_is_free_during_jitter_and_held_during_submit(monkeypatch):
     use_case = _use_case_returning(_landed())
     worker = _worker(use_case, submission_jitter_secs=5)

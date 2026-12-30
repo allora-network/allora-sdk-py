@@ -1502,8 +1502,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 if ctx.is_cancelled() or not await self._apply_submission_jitter(ctx, selected_nonce):
                     return
                 async with self._submit_hold() as hold:
-                    # Both can change while waiting for the lock.
-                    if ctx.is_cancelled():
+                    # All of these can change while waiting for the lock.
+                    if ctx.is_cancelled() or self._shutting_down:
                         return
                     if selected_nonce in self.submitted_nonces:
                         continue
@@ -1713,6 +1713,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         # _spawn_startup_step_retry between the cancel and ctx.cleanup() would
         # otherwise start a replacement that survives shutdown.
         self._shutting_down = True
+
+        # run(timeout=...) reaches cleanup without cancelling the context, and
+        # websocket callbacks are not cleanup tasks: cancelling here is what
+        # wakes one waiting out its jitter and stops it submitting.
+        ctx.cancel()
 
         # A detached startup retry outlives the worker otherwise: the faucet
         # step polls balance for minutes, so it would keep issuing network
