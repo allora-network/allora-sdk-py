@@ -15,6 +15,7 @@ import sys
 import time
 from textwrap import dedent, indent
 import traceback
+from dataclasses import dataclass
 from contextlib import asynccontextmanager
 import logging
 from typing import Any, Generic, Optional, AsyncIterator, TypeVar
@@ -92,8 +93,11 @@ DEFAULT_BLOCK_DURATION_SECS = 6.0
 # Blocks kept free between the end of a jitter sleep and the submission
 # deadline: one to build and broadcast the payload, one for its inclusion.
 SUBMISSION_JITTER_HEADROOM_BLOCKS = 2
-# Shortest interval between latest-height reads while waiting out a jitter draw.
+# Interval between latest-height reads while waiting out a jitter draw.
 SUBMISSION_JITTER_POLL_SECS = 0.5
+# Conservative lower bound on block time. A deadline that stays out of reach
+# during the delay even at this rate needs no height reads.
+SUBMISSION_JITTER_MIN_BLOCK_SECS = 0.25
 
 # Default per-cycle cap for inferer/forecaster unfulfilled nonce processing.
 DEFAULT_MAX_UNFULFILLED_WORKER_NONCES = 10
@@ -120,6 +124,33 @@ FAUCET_RETRY_AFTER_UNAVAILABLE_SECS = 15 * 60
 FAUCET_RETRY_AFTER_DISABLED_SECS = 60 * 60
 FAUCET_RETRY_AFTER_QUOTA_UNKNOWN_SECS = 60 * 60
 FAUCET_DRAIN_TIMEOUT_SECS = 5.0
+
+
+@dataclass(frozen=True)
+class JitterPlan:
+    """One nonce's jitter draw and the chain state it was based on.
+
+    ``latest_start_height`` is the deadline less the reserved headroom. It is
+    None when the deadline is unknown, and ``height`` is None when the latest
+    block could not be read.
+    """
+
+    delay: float
+    latest_start_height: Optional[int] = None
+    height: Optional[int] = None
+
+    def deadline_reachable_during_delay(self) -> bool:
+        """Whether blocks could reach ``latest_start_height`` within ``delay``.
+
+        Assumes blocks as fast as ``SUBMISSION_JITTER_MIN_BLOCK_SECS``. An
+        unknown height counts as reachable.
+        """
+        if self.latest_start_height is None:
+            return False
+        if self.height is None:
+            return True
+        spare_blocks = self.latest_start_height - self.height
+        return spare_blocks * SUBMISSION_JITTER_MIN_BLOCK_SECS <= self.delay
 
 
 class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
@@ -1411,8 +1442,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return None
         return await resolve(nonce)
 
-    async def _submission_jitter_delay(self, timeout_height: Optional[int]) -> float:
-        """Draw one jitter sleep, capped short of the deadline ``timeout_height``.
+    async def _plan_submission_jitter(self, nonce: int) -> JitterPlan:
+        """Resolve the deadline and height once, and draw one jitter delay.
 
         ``SUBMISSION_JITTER_HEADROOM_BLOCKS`` are held back from the remaining
         window so the payload can still be built, broadcast and included.
@@ -1421,24 +1452,27 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         spent on earlier nonces or waiting for the submit lock would make the
         event height stale and overstate the time left.
 
-        Returns 0 when no time is left beyond that headroom, so the caller
+        The delay is 0 when no time is left beyond that headroom, so the caller
         submits immediately.
         When the deadline or current height is unknown the draw is uncapped, in
         [0, submission_jitter_secs], rather than refusing to jitter.
         """
         cap = self.submission_jitter_secs
-        if cap <= 0:
-            return 0.0
+        latest_start_height: Optional[int] = None
+        height: Optional[int] = None
 
+        timeout_height = await self._submission_timeout_height(nonce)
         if timeout_height is not None:
+            latest_start_height = timeout_height - SUBMISSION_JITTER_HEADROOM_BLOCKS
             height = await self._current_block_height()
-            if height is not None:
-                spare_blocks = timeout_height - height - SUBMISSION_JITTER_HEADROOM_BLOCKS
-                cap = min(cap, max(0, spare_blocks) * self.block_duration_secs)
+        if latest_start_height is not None and height is not None:
+            cap = min(cap, max(0, latest_start_height - height) * self.block_duration_secs)
 
-        if cap <= 0:
-            return 0.0
-        return random.uniform(0.0, cap)
+        return JitterPlan(
+            delay=random.uniform(0.0, cap) if cap > 0 else 0.0,
+            latest_start_height=latest_start_height,
+            height=height,
+        )
 
     async def _sleep_for_jitter(self, ctx: Context, delay: float) -> bool:
         """Sleep ``delay`` seconds unless ``ctx`` is cancelled first.
@@ -1452,29 +1486,26 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             pass
         return not ctx.is_cancelled()
 
-    async def _wait_for_jitter_window(
-        self, ctx: Context, timeout_height: Optional[int], delay: float
-    ) -> bool:
-        """Wait out ``delay``, or less if the chain nears ``timeout_height``.
+    async def _wait_for_jitter_window(self, ctx: Context, plan: JitterPlan) -> bool:
+        """Wait out the planned delay, or less if the chain nears the deadline.
 
-        ``delay`` was capped using an estimated block duration, so blocks that
-        arrive faster than estimated could use up the window mid-wait. Polling
-        the height ends the wait once only the reserved headroom is left. With
-        an unknown deadline the full delay is waited.
+        The delay was capped using an estimated block duration, so blocks that
+        arrive faster than estimated could use up the window mid-wait. When
+        that is possible, polling the height ends the wait once only the
+        reserved headroom is left.
 
         Returns True when it is time to submit, False when cancelled.
         """
-        if timeout_height is None:
-            return await self._sleep_for_jitter(ctx, delay)
+        if plan.latest_start_height is None or not plan.deadline_reachable_during_delay():
+            return await self._sleep_for_jitter(ctx, plan.delay)
 
-        latest_start_height = timeout_height - SUBMISSION_JITTER_HEADROOM_BLOCKS
         loop = asyncio.get_running_loop()
-        wait_until = loop.time() + delay
+        wait_until = loop.time() + plan.delay
         while (remaining := wait_until - loop.time()) > 0:
             if not await self._sleep_for_jitter(ctx, min(SUBMISSION_JITTER_POLL_SECS, remaining)):
                 return False
             height = await self._height_within(wait_until - loop.time())
-            if height is not None and height >= latest_start_height:
+            if height is not None and height >= plan.latest_start_height:
                 break
         return not ctx.is_cancelled()
 
@@ -1488,17 +1519,16 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return None
 
     async def _draw_and_wait_jitter(self, ctx: Context, nonce: int) -> bool:
-        """Resolve the deadline, draw a delay and wait it out; False when cancelled."""
-        timeout_height = await self._submission_timeout_height(nonce)
-        delay = await self._submission_jitter_delay(timeout_height)
-        if delay <= 0:
+        """Plan this nonce's jitter and wait it out; False when cancelled."""
+        plan = await self._plan_submission_jitter(nonce)
+        if plan.delay <= 0:
             return not ctx.is_cancelled()
 
         logger.info(
-            f"   Submission jitter: sleeping {delay:.2f}s before nonce {nonce} "
+            f"   Submission jitter: sleeping {plan.delay:.2f}s before nonce {nonce} "
             f"(topic={self.topic_id})"
         )
-        return await self._wait_for_jitter_window(ctx, timeout_height, delay)
+        return await self._wait_for_jitter_window(ctx, plan)
 
     async def _apply_submission_jitter(self, ctx: Context, nonce: int) -> bool:
         """Take this nonce's one jitter sleep before payload construction.
