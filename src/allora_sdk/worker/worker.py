@@ -1404,24 +1404,12 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         """Sleep ``delay`` seconds unless ``ctx`` is cancelled first.
 
         Returns True when the full delay elapsed, False when the worker was
-        cancelled. The cancellation event is raced against the timer so
-        shutdown does not wait out a jitter draw.
+        cancelled, so shutdown does not wait out a jitter draw.
         """
-        if delay <= 0:
-            return not ctx.is_cancelled()
-
-        sleeper = asyncio.create_task(asyncio.sleep(delay))
-        cancelled = asyncio.create_task(ctx.wait_for_cancellation())
         try:
-            await asyncio.wait(
-                {sleeper, cancelled},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        finally:
-            for task in (sleeper, cancelled):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(sleeper, cancelled, return_exceptions=True)
+            await asyncio.wait_for(ctx.wait_for_cancellation(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
         return not ctx.is_cancelled()
 
     async def _apply_submission_jitter(self, ctx: Context, nonce: int) -> bool:
