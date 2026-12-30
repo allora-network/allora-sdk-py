@@ -178,7 +178,7 @@ async def test_jitter_is_capped_at_remaining_submission_window(monkeypatch):
     worker = _worker(use_case, submission_jitter_secs=5)
     worker.block_duration_secs = 1.0
     use_case.submission_timeout_height.return_value = 110
-    _set_heights(worker, 108)
+    _set_heights(worker, 105)
     _neutralize(worker, monkeypatch)
 
     delays: list[float] = []
@@ -190,25 +190,26 @@ async def test_jitter_is_capped_at_remaining_submission_window(monkeypatch):
     monkeypatch.setattr(worker, "_sleep_for_jitter", fake_sleep)
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
-    # Deadline 110, latest height 108 -> 2 blocks left -> cap 2s.
+    # Deadline 110, latest height 105, 2 blocks of headroom -> cap 3s.
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 100), timeout=5)
 
-    assert delays == [2.0]
+    assert delays == [3.0]
 
 
 @pytest.mark.asyncio
-async def test_zero_cap_skips_sleep_and_submits(monkeypatch):
+@pytest.mark.parametrize("height", [108, 110, 111])
+async def test_zero_cap_skips_sleep_and_submits(height, monkeypatch):
     use_case = _use_case_returning(_landed())
     use_case.get_unfulfilled_nonces.return_value = {100}
     worker = _worker(use_case, submission_jitter_secs=5)
     worker.block_duration_secs = 1.0
     use_case.submission_timeout_height.return_value = 110
-    _set_heights(worker, 110)
+    _set_heights(worker, height)
     _neutralize(worker, monkeypatch)
     sleeper = AsyncMock(return_value=True)
     monkeypatch.setattr(worker, "_sleep_for_jitter", sleeper)
 
-    # Already at the deadline; nothing is left to sleep for.
+    # Deadline 110: only the headroom, or nothing, is left.
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 100), timeout=5)
 
     sleeper.assert_not_awaited()
@@ -216,18 +217,28 @@ async def test_zero_cap_skips_sleep_and_submits(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_height_is_refreshed_for_every_nonce(monkeypatch):
+@pytest.mark.parametrize(
+    "blocks_per_sleep, expected",
+    [
+        (6, [7.0, 2.0]),  # 110 - 101 - 2, then 111 - 107 - 2
+        (8, [7.0]),  # 111 - 109 - 2 leaves nothing, so no second sleep
+    ],
+)
+async def test_height_advancing_during_a_sleep_shrinks_the_next_cap(
+    blocks_per_sleep, expected, monkeypatch
+):
     use_case = _use_case_returning(_landed())
     use_case.get_unfulfilled_nonces.return_value = {100, 101}
     use_case.submission_timeout_height.side_effect = lambda nonce: nonce + 10
     worker = _worker(use_case, submission_jitter_secs=60)
     worker.block_duration_secs = 1.0
-    _set_heights(worker, 101, 107)
+    _set_heights(worker, 101)
     _neutralize(worker, monkeypatch)
     delays: list[float] = []
 
     async def fake_sleep(ctx, delay):
         delays.append(delay)
+        _set_heights(worker, 101 + blocks_per_sleep)
         return True
 
     monkeypatch.setattr(worker, "_sleep_for_jitter", fake_sleep)
@@ -235,8 +246,8 @@ async def test_height_is_refreshed_for_every_nonce(monkeypatch):
 
     await asyncio.wait_for(worker._maybe_submit(worker._ctx), timeout=5)
 
-    # 110 - 101, then 111 - 107: the second draw sees the later height.
-    assert delays == [9.0, 4.0]
+    assert delays == expected
+    assert [c.args[0] for c in use_case.submit.await_args_list] == [100, 101]
 
 
 @pytest.mark.asyncio
@@ -249,7 +260,7 @@ async def test_worker_roles_cap_jitter_at_worker_window(role, monkeypatch):
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker.use_case.submission_timeout_height(1000) == 1010
-    assert await worker._submission_jitter_delay(1000) == 7.0
+    assert await worker._submission_jitter_delay(1000) == 5.0
 
 
 @pytest.mark.asyncio
@@ -265,7 +276,7 @@ async def test_reputer_caps_jitter_at_reputer_window_not_worker_window(monkeypat
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker.use_case.submission_timeout_height(1000) == 1108
-    assert await worker._submission_jitter_delay(1000) == 8.0
+    assert await worker._submission_jitter_delay(1000) == 6.0
 
 
 @pytest.mark.asyncio

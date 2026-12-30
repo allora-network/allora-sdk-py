@@ -161,10 +161,11 @@ inference_worker = AlloraWorker.inferer(
     # seconds. Processes subscribed to the same topic all wake on the same
     # window-open event; a uniform draw in [0, submission_jitter_secs) spreads
     # their simulations and broadcasts instead of hitting the mempool at once.
-    # The draw is capped at the remaining submission window and the wait is
-    # aborted on shutdown. The SDK default is 0 (off) to preserve existing
-    # timing; the Allora off-chain node defaults to 5 seconds. Falls back to
-    # $SUBMISSION_JITTER when the argument is None.
+    # The draw is capped at the remaining submission window, less two blocks
+    # for broadcast and inclusion, and the wait is aborted on shutdown. The SDK
+    # default is 0 (off) to preserve existing timing; the Allora off-chain node
+    # defaults to 5 seconds. Falls back to $SUBMISSION_JITTER when the argument
+    # is None.
     # submission_jitter_secs=5.0,
 )
 ```

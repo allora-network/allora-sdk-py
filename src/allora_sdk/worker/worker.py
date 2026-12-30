@@ -93,6 +93,9 @@ DEFAULT_BLOCK_DURATION_SECS = 6.0
 # (off) so existing deployments keep their timing; the Allora off-chain node
 # defaults to 5 seconds.
 DEFAULT_SUBMISSION_JITTER_SECS = 0.0
+# Blocks kept free between the end of a jitter sleep and the submission
+# deadline: one to build and broadcast the payload, one for its inclusion.
+SUBMISSION_JITTER_HEADROOM_BLOCKS = 2
 
 # Default per-cycle cap for inferer/forecaster unfulfilled nonce processing.
 DEFAULT_MAX_UNFULFILLED_WORKER_NONCES = 10
@@ -487,7 +490,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             submission_jitter_secs: Optional random delay in seconds before the first
                 submission for each nonce. Explicit argument wins, then
                 $SUBMISSION_JITTER, else 0 (off). The draw is capped at the
-                remaining submission window and aborted on shutdown.
+                remaining submission window, less two blocks for broadcast
+                and inclusion, and aborted on shutdown.
             debug: Enable debug logging
         """
         if use_case is None:
@@ -1375,13 +1379,17 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return None
 
     async def _submission_jitter_delay(self, nonce: int) -> float:
-        """Draw this nonce's jitter sleep, capped at its submission deadline.
+        """Draw this nonce's jitter sleep, capped short of its submission deadline.
+
+        ``SUBMISSION_JITTER_HEADROOM_BLOCKS`` are held back from the remaining
+        window so the payload can still be built, broadcast and included.
 
         The height is read here rather than taken from the window event: time
         spent on earlier nonces or waiting for the submit lock would make the
         event height stale and overstate the time left.
 
-        Returns 0 when the window is closed, so the caller submits immediately.
+        Returns 0 when no time is left beyond that headroom, so the caller
+        submits immediately.
         When the deadline or current height is unknown the draw is uncapped, in
         [0, submission_jitter_secs], rather than refusing to jitter.
         """
@@ -1393,7 +1401,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if timeout_height is not None:
             height = await self._current_block_height()
             if height is not None:
-                cap = min(cap, max(0, timeout_height - height) * self.block_duration_secs)
+                spare_blocks = timeout_height - height - SUBMISSION_JITTER_HEADROOM_BLOCKS
+                cap = min(cap, max(0, spare_blocks) * self.block_duration_secs)
 
         if cap <= 0:
             return 0.0
