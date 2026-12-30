@@ -182,6 +182,15 @@ class Inferer:
             self._topic_cache = await resolve_topic(self.client, self.topic_id)
         return self._topic_cache
 
+    async def submission_timeout_height(self, nonce: int) -> int | None:
+        """Last block at which a payload for ``nonce`` is accepted, or None if unknown."""
+        topic = await self._cached_topic()
+        if topic is None:
+            return None
+        return worker_submission_timeout_height(
+            nonce, int(getattr(topic, "worker_submission_window", 0) or 0)
+        )
+
     async def submit(self, nonce: int, account_seq: Optional[int]) -> WorkerResult[TInfererRunFnResult] | TxError | Exception:
         try:
             if self.predict_fn is None:
@@ -215,13 +224,7 @@ class Inferer:
         else:
             prediction_dict = [InputLabeledValue(label='y', value=canonicalize_dec(prediction))]
 
-        topic = await self._cached_topic()
-        timeout_height = (
-            worker_submission_timeout_height(
-                nonce, int(getattr(topic, "worker_submission_window", 0) or 0)
-            )
-            if topic is not None else None
-        )
+        timeout_height = await self.submission_timeout_height(nonce)
 
         try:
             pending = await self.client.emissions.tx.insert_worker_payload(

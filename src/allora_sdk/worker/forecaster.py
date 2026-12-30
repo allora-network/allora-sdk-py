@@ -133,6 +133,15 @@ class Forecaster:
             self._topic_cache = await resolve_topic(self.client, self.topic_id)
         return self._topic_cache
 
+    async def submission_timeout_height(self, nonce: int) -> int | None:
+        """Last block at which a payload for ``nonce`` is accepted, or None if unknown."""
+        topic = await self._cached_topic()
+        if topic is None:
+            return None
+        return worker_submission_timeout_height(
+            nonce, int(getattr(topic, "worker_submission_window", 0) or 0)
+        )
+
     async def submit(self, nonce: int, account_seq: Optional[int]) -> WorkerResult[TForecasterRunFnResult] | TxError | Exception:
         try:
             if self.forecast_fn is None:
@@ -164,13 +173,7 @@ class Forecaster:
                 for addr, pred in sorted(forecasts_raw.items(), key=lambda kv: kv[0])
             ]
 
-            topic = await self._cached_topic()
-            timeout_height = (
-                worker_submission_timeout_height(
-                    nonce, int(getattr(topic, "worker_submission_window", 0) or 0)
-                )
-                if topic is not None else None
-            )
+            timeout_height = await self.submission_timeout_height(nonce)
 
             pending = await self.client.emissions.tx.insert_worker_payload(
                 topic_id=self.topic_id,

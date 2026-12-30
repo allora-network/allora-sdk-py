@@ -544,9 +544,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         self.block_duration_secs = block_duration_secs
         self.submit_hold_timeout_secs = submit_hold_timeout_secs
         self.submission_jitter_secs = resolve_submission_jitter_from_env(submission_jitter_secs)
-        # Set from the topic when it loads; 0 means unknown. Used only to cap
-        # the jitter draw at the remaining submission window.
-        self._submission_window_blocks = 0
         self.max_unfulfilled_nonces = max(1, max_unfulfilled_nonces)
         self.show_banner = show_banner
 
@@ -723,10 +720,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             logger.warning(f"Could not read topic {self.topic_id}: {e}")
 
 
-        window_blocks = int(getattr(topic, "worker_submission_window", 0) or 0) if topic else 0
-        # Retained for the submission-jitter cap, which uses the same window.
-        self._submission_window_blocks = window_blocks
-
         if self._explicit_polling_interval is not None:
             logger.info(
                 f"Polling every {self.polling_interval}s for topic {self.topic_id} "
@@ -736,6 +729,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             # _ensure_initialized returns early and never retries the fetch.
             self._polling_interval_derived = topic is not None
             return topic
+
+        window_blocks = int(getattr(topic, "worker_submission_window", 0) or 0) if topic else 0
 
         if window_blocks <= 0:
             logger.warning(
@@ -1262,7 +1257,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return
 
         try:
-            await self._maybe_submit(ctx, nonce, height)
+            await self._maybe_submit(ctx, nonce)
         except Exception as e:
             logger.error(f"Error handling event: {e}")
 
@@ -1358,24 +1353,42 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             logger.debug(f"Could not read latest block height for submission jitter: {exc}")
             return None
 
-    async def _submission_jitter_delay(self, nonce: int, height: Optional[int]) -> float:
-        """Draw this nonce's jitter sleep, capped at the remaining window.
+    async def _submission_timeout_height(self, nonce: int) -> Optional[int]:
+        """Last block at which this role's payload for ``nonce`` is accepted.
+
+        Worker and reputer windows differ, so the use case owns the
+        calculation. ``submission_timeout_height`` is optional on custom use
+        cases; None means the deadline is unknown.
+        """
+        resolve = getattr(self.use_case, "submission_timeout_height", None)
+        if resolve is None:
+            return None
+        try:
+            return await resolve(nonce)
+        except Exception as exc:
+            logger.debug(f"Could not resolve submission deadline for nonce {nonce}: {exc}")
+            return None
+
+    async def _submission_jitter_delay(self, nonce: int) -> float:
+        """Draw this nonce's jitter sleep, capped at its submission deadline.
+
+        The height is read here rather than taken from the window event: time
+        spent on earlier nonces or waiting for the submit lock would make the
+        event height stale and overstate the time left.
 
         Returns 0 when the window is closed, so the caller submits immediately.
-        When the window or current height is unknown, falls back to the node's
-        uncapped behaviour rather than refusing to jitter.
+        When the deadline or current height is unknown the draw is uncapped, in
+        [0, submission_jitter_secs], rather than refusing to jitter.
         """
         cap = self.submission_jitter_secs
         if cap <= 0:
             return 0.0
 
-        window_blocks = self._submission_window_blocks
-        if window_blocks > 0:
-            if height is None:
-                height = await self._current_block_height()
+        timeout_height = await self._submission_timeout_height(nonce)
+        if timeout_height is not None:
+            height = await self._current_block_height()
             if height is not None:
-                blocks_left = max(0, nonce + window_blocks - height)
-                cap = min(cap, blocks_left * self.block_duration_secs)
+                cap = min(cap, max(0, timeout_height - height) * self.block_duration_secs)
 
         if cap <= 0:
             return 0.0
@@ -1405,12 +1418,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             await asyncio.gather(sleeper, cancelled, return_exceptions=True)
         return not ctx.is_cancelled()
 
-    async def _apply_submission_jitter(
-        self,
-        ctx: Context,
-        nonce: int,
-        height: Optional[int] = None,
-    ) -> bool:
+    async def _apply_submission_jitter(self, ctx: Context, nonce: int) -> bool:
         """Take this nonce's one jitter sleep before payload construction.
 
         Whichever submission path (window event or polling) reaches a nonce
@@ -1423,7 +1431,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return True
         self._jittered_nonces.add(nonce)
 
-        delay = await self._submission_jitter_delay(nonce, height)
+        delay = await self._submission_jitter_delay(nonce)
         if delay <= 0:
             return not ctx.is_cancelled()
 
@@ -1433,12 +1441,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         )
         return await self._sleep_for_jitter(ctx, delay)
 
-    async def _maybe_submit(
-        self,
-        ctx: Context,
-        nonce: Optional[int] = None,
-        height: Optional[int] = None,
-    ):
+    async def _maybe_submit(self, ctx: Context, nonce: Optional[int] = None):
         await self._ensure_initialized()
 
         if ctx.is_cancelled():
@@ -1448,7 +1451,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             hold = async_timeout.timeout(self.submit_hold_timeout_secs)
             try:
                 async with hold:
-                    await self._maybe_submit_impl(ctx, nonce, height)
+                    await self._maybe_submit_impl(ctx, nonce)
             except asyncio.TimeoutError:
                 # gRPC deadlines are also TimeoutError; only swallow our own.
                 if not hold.expired:
@@ -1457,12 +1460,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                     f"❌ Submission for topic {self.topic_id} exceeded {self.submit_hold_timeout_secs}s; abandoned"
                 )
 
-    async def _maybe_submit_impl(
-        self,
-        ctx: Context,
-        nonce: Optional[int] = None,
-        height: Optional[int] = None,
-    ):
+    async def _maybe_submit_impl(self, ctx: Context, nonce: Optional[int] = None):
         """Core submission logic; must be called while holding _submit_lock."""
         if ctx.is_cancelled():
             return
@@ -1624,7 +1622,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             # One jitter sleep per nonce, before the payload is built. The
             # polling and websocket paths share this gate, so whichever gets
             # here first takes the sleep and the other does not repeat it.
-            if not await self._apply_submission_jitter(ctx, nonce, height):
+            if not await self._apply_submission_jitter(ctx, nonce):
                 break
 
             # TxManager resolves the account sequence at build time (and

@@ -16,9 +16,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from allora_sdk.rpc_client.client import resolve_submission_jitter_from_env
-from allora_sdk.rpc_client.tx_manager import TxTimeoutError
+from allora_sdk.rpc_client.tx_manager import FeeTier, TxTimeoutError
 from allora_sdk.utils import Context
 from allora_sdk.worker import worker as worker_mod
+from allora_sdk.worker.forecaster import Forecaster
+from allora_sdk.worker.inferer import Inferer
+from allora_sdk.worker.reputer import Reputer
 from allora_sdk.worker.types import WorkerResult
 from allora_sdk.worker.worker import AlloraWorker
 
@@ -30,6 +33,7 @@ def _use_case_returning(result) -> MagicMock:
     use_case.worker_is_whitelisted = AsyncMock(return_value=True)
     use_case.get_unfulfilled_nonces = AsyncMock(return_value={7})
     use_case.submit = AsyncMock(return_value=result)
+    use_case.submission_timeout_height = AsyncMock(return_value=None)
     return use_case
 
 
@@ -56,6 +60,31 @@ def _worker(use_case, submission_jitter_secs: float = 0.0) -> AlloraWorker:
     worker._queue = asyncio.Queue()
     worker._chain_id = "allora-testnet-1"
     return worker
+
+
+def _set_heights(worker: AlloraWorker, *heights: int) -> None:
+    """Serve ``heights`` in order as the node's latest block."""
+    worker.client.tendermint.query.get_latest_block = AsyncMock(
+        side_effect=[
+            MagicMock(sdk_block=MagicMock(header=MagicMock(height=h))) for h in heights
+        ]
+    )
+
+
+def _client_with_topic(**topic) -> MagicMock:
+    client = MagicMock()
+    client.emissions.query.get_topic = AsyncMock(
+        return_value=MagicMock(topic=MagicMock(**topic))
+    )
+    return client
+
+
+def _role(name: str, client: MagicMock):
+    if name == "inferer":
+        return Inferer(MagicMock(), client, 1, lambda _: 1.0, FeeTier.STANDARD)
+    if name == "forecaster":
+        return Forecaster(MagicMock(), client, 1, lambda _: {}, FeeTier.STANDARD)
+    return Reputer(MagicMock(), client, 1, lambda *_: 0.0)
 
 
 def _neutralize(worker: AlloraWorker, monkeypatch) -> None:
@@ -132,7 +161,7 @@ async def test_positive_jitter_sleeps_once_per_nonce_and_not_on_retry(monkeypatc
         return True
 
     monkeypatch.setattr(worker, "_sleep_for_jitter", fake_sleep)
-    # No topic window loaded: the draw is uncapped, matching the node fallback.
+    # Unknown deadline: the draw is uncapped, matching the node fallback.
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
@@ -145,9 +174,11 @@ async def test_positive_jitter_sleeps_once_per_nonce_and_not_on_retry(monkeypatc
 @pytest.mark.asyncio
 async def test_jitter_is_capped_at_remaining_submission_window(monkeypatch):
     use_case = _use_case_returning(_landed())
+    use_case.get_unfulfilled_nonces.return_value = {100}
     worker = _worker(use_case, submission_jitter_secs=5)
     worker.block_duration_secs = 1.0
-    worker._submission_window_blocks = 10
+    use_case.submission_timeout_height.return_value = 110
+    _set_heights(worker, 108)
     _neutralize(worker, monkeypatch)
 
     delays: list[float] = []
@@ -159,8 +190,8 @@ async def test_jitter_is_capped_at_remaining_submission_window(monkeypatch):
     monkeypatch.setattr(worker, "_sleep_for_jitter", fake_sleep)
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
-    # nonce 100, window 10, latest height 108 -> 2 blocks left -> cap 2s.
-    await asyncio.wait_for(worker._maybe_submit(worker._ctx, 100, 108), timeout=5)
+    # Deadline 110, latest height 108 -> 2 blocks left -> cap 2s.
+    await asyncio.wait_for(worker._maybe_submit(worker._ctx, 100), timeout=5)
 
     assert delays == [2.0]
 
@@ -168,18 +199,108 @@ async def test_jitter_is_capped_at_remaining_submission_window(monkeypatch):
 @pytest.mark.asyncio
 async def test_zero_cap_skips_sleep_and_submits(monkeypatch):
     use_case = _use_case_returning(_landed())
+    use_case.get_unfulfilled_nonces.return_value = {100}
     worker = _worker(use_case, submission_jitter_secs=5)
     worker.block_duration_secs = 1.0
-    worker._submission_window_blocks = 10
+    use_case.submission_timeout_height.return_value = 110
+    _set_heights(worker, 110)
     _neutralize(worker, monkeypatch)
     sleeper = AsyncMock(return_value=True)
     monkeypatch.setattr(worker, "_sleep_for_jitter", sleeper)
 
-    # The window closes at nonce + window_blocks; nothing is left to sleep for.
-    await asyncio.wait_for(worker._maybe_submit(worker._ctx, 100, 110), timeout=5)
+    # Already at the deadline; nothing is left to sleep for.
+    await asyncio.wait_for(worker._maybe_submit(worker._ctx, 100), timeout=5)
 
     sleeper.assert_not_awaited()
     assert use_case.submit.await_args.args == (100, None)
+
+
+@pytest.mark.asyncio
+async def test_height_is_refreshed_for_every_nonce(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    use_case.get_unfulfilled_nonces.return_value = {100, 101}
+    use_case.submission_timeout_height.side_effect = lambda nonce: nonce + 10
+    worker = _worker(use_case, submission_jitter_secs=60)
+    worker.block_duration_secs = 1.0
+    _set_heights(worker, 101, 107)
+    _neutralize(worker, monkeypatch)
+    delays: list[float] = []
+
+    async def fake_sleep(ctx, delay):
+        delays.append(delay)
+        return True
+
+    monkeypatch.setattr(worker, "_sleep_for_jitter", fake_sleep)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    await asyncio.wait_for(worker._maybe_submit(worker._ctx), timeout=5)
+
+    # 110 - 101, then 111 - 107: the second draw sees the later height.
+    assert delays == [9.0, 4.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["inferer", "forecaster"])
+async def test_worker_roles_cap_jitter_at_worker_window(role, monkeypatch):
+    client = _client_with_topic(worker_submission_window=10)
+    worker = _worker(_role(role, client), submission_jitter_secs=60)
+    worker.block_duration_secs = 1.0
+    _set_heights(worker, 1003)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    assert await worker.use_case.submission_timeout_height(1000) == 1010
+    assert await worker._submission_jitter_delay(1000) == 7.0
+
+
+@pytest.mark.asyncio
+async def test_reputer_caps_jitter_at_reputer_window_not_worker_window(monkeypatch):
+    # Reputer end block: 1000 + 50 + 22 + 36 = 1108. The worker window (10)
+    # closed long before and must not zero the cap.
+    client = _client_with_topic(
+        worker_submission_window=10, ground_truth_lag=50, epoch_length=36
+    )
+    worker = _worker(_role("reputer", client), submission_jitter_secs=60)
+    worker.block_duration_secs = 1.0
+    _set_heights(worker, 1100)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    assert await worker.use_case.submission_timeout_height(1000) == 1108
+    assert await worker._submission_jitter_delay(1000) == 8.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["inferer", "forecaster", "reputer"])
+async def test_unavailable_topic_metadata_leaves_jitter_uncapped(role, monkeypatch):
+    client = MagicMock()
+    client.emissions.query.get_topic = AsyncMock(side_effect=RuntimeError("down"))
+    worker = _worker(_role(role, client), submission_jitter_secs=5)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    assert await worker.use_case.submission_timeout_height(1000) is None
+    assert await worker._submission_jitter_delay(1000) == 5.0
+
+
+@pytest.mark.asyncio
+async def test_use_case_without_deadline_hook_draws_uncapped(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    del use_case.submission_timeout_height
+    worker = _worker(use_case, submission_jitter_secs=5)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    assert await worker._submission_jitter_delay(1000) == 5.0
+
+
+@pytest.mark.asyncio
+async def test_unknown_height_draws_uncapped(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    use_case.submission_timeout_height.return_value = 1001
+    worker = _worker(use_case, submission_jitter_secs=5)
+    worker.client.tendermint.query.get_latest_block = AsyncMock(
+        side_effect=RuntimeError("down")
+    )
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    assert await worker._submission_jitter_delay(1000) == 5.0
 
 
 @pytest.mark.asyncio

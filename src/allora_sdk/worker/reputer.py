@@ -152,6 +152,17 @@ class Reputer:
             self._topic_cache = await resolve_topic(self.client, self.topic_id)
         return self._topic_cache
 
+    async def submission_timeout_height(self, nonce: int) -> int | None:
+        """Last block at which a payload for ``nonce`` is accepted, or None if unknown."""
+        topic = await self._cached_topic()
+        if topic is None:
+            return None
+        return reputer_submission_timeout_height(
+            nonce,
+            int(getattr(topic, "ground_truth_lag", 0) or 0),
+            int(getattr(topic, "epoch_length", 0) or 0),
+        )
+
     async def submit(self, nonce: int, account_seq: Optional[int]) -> WorkerResult[InputValueBundle] | TxError | Exception:
         """Submit a reputer payload for the given nonce.
 
@@ -190,15 +201,7 @@ class Reputer:
         )
         loss_bundle.reputer = sender
 
-        topic = await self._cached_topic()
-        timeout_height = (
-            reputer_submission_timeout_height(
-                nonce,
-                int(getattr(topic, "ground_truth_lag", 0) or 0),
-                int(getattr(topic, "epoch_length", 0) or 0),
-            )
-            if topic is not None else None
-        )
+        timeout_height = await self.submission_timeout_height(nonce)
 
         try:
             pending = await self.client.emissions.tx.insert_reputer_payload(
