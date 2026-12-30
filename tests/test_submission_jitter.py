@@ -15,10 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from allora_sdk.rpc_client.client import (
-    resolve_submission_jitter_from_env,
-    resolve_tx_settings_from_env,
-)
+from allora_sdk.rpc_client.client import resolve_submission_jitter_from_env
 from allora_sdk.rpc_client.tx_manager import TxTimeoutError
 from allora_sdk.utils import Context
 from allora_sdk.worker import worker as worker_mod
@@ -85,12 +82,7 @@ def test_constructor_leaves_jitter_unset():
 def test_env_jitter_is_honored_only_when_arg_is_none(monkeypatch):
     monkeypatch.setenv("SUBMISSION_JITTER", "2.5")
     assert resolve_submission_jitter_from_env(None) == 2.5
-    assert resolve_tx_settings_from_env()["submission_jitter_secs"] == 2.5
-
     assert resolve_submission_jitter_from_env(0) == 0.0
-    assert resolve_tx_settings_from_env(submission_jitter_secs=0)[
-        "submission_jitter_secs"
-    ] == 0.0
 
 
 def test_unset_env_disables_jitter(monkeypatch):

@@ -134,7 +134,6 @@ def resolve_tx_settings_from_env(
     base_gas: Optional[int] = None,
     simulate_gas_from_start: Optional[bool] = None,
     max_retries: Optional[int] = None,
-    submission_jitter_secs: Optional[float] = None,
 ) -> dict[str, Any]:
     """Fill any unset tx setting from the environment.
 
@@ -148,10 +147,6 @@ def resolve_tx_settings_from_env(
     explicit argument) are unset. Prefer the namespaced form in shared
     containers — another component's ``MAX_RETRIES`` (e.g. ``unlimited``) would
     otherwise fail client startup or silently change this SDK's retry budget.
-
-    ``submission_jitter_secs`` is worker-only (it is not an AlloraRPCClient
-    setting), but it is resolved here so the worker factories get the same
-    explicit-argument-over-env semantics as the tx knobs.
     """
     if fee_granter is None:
         # Blank is unset, matching _env_number/_env_bool: a k8s manifest that
@@ -174,7 +169,6 @@ def resolve_tx_settings_from_env(
         max_retries = _env_number("ALLORA_MAX_RETRIES", int)
         if max_retries is None:
             max_retries = _env_number("MAX_RETRIES", int)
-    submission_jitter_secs = resolve_submission_jitter_from_env(submission_jitter_secs)
     return {
         "fee_granter": fee_granter,
         "max_fees": max_fees,
@@ -183,7 +177,6 @@ def resolve_tx_settings_from_env(
         "base_gas": base_gas,
         "simulate_gas_from_start": simulate_gas_from_start,
         "max_retries": max_retries,
-        "submission_jitter_secs": submission_jitter_secs,
     }
 
 
@@ -485,22 +478,17 @@ class AlloraRPCClient:
             network = AlloraNetworkConfig.from_env()
         if wallet is None:
             wallet = AlloraWalletConfig.from_env()
-        tx_settings = resolve_tx_settings_from_env(
-            fee_granter=fee_granter,
-            max_fees=max_fees,
-            account_sequence_retry_delay=account_sequence_retry_delay,
-            gas_adjustment=gas_adjustment,
-            base_gas=base_gas,
-            simulate_gas_from_start=simulate_gas_from_start,
-            max_retries=max_retries,
-        )
-        # Submission jitter belongs to AlloraWorker, not the RPC client. The
-        # resolver includes it for the worker factories' env semantics; drop it
-        # here so it is not passed to the client constructor.
-        tx_settings.pop("submission_jitter_secs", None)
         return cls(
             network=network,
             wallet=wallet,
             debug=debug,
-            **tx_settings,
+            **resolve_tx_settings_from_env(
+                fee_granter=fee_granter,
+                max_fees=max_fees,
+                account_sequence_retry_delay=account_sequence_retry_delay,
+                gas_adjustment=gas_adjustment,
+                base_gas=base_gas,
+                simulate_gas_from_start=simulate_gas_from_start,
+                max_retries=max_retries,
+            ),
         )

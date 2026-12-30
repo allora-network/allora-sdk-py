@@ -194,23 +194,19 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             An instance of AlloraWorker configured as an inferer
         """
         wallet_initialized = init_worker_wallet(wallet)
-        tx_settings = resolve_tx_settings_from_env(
-            fee_granter=fee_granter,
-            max_fees=max_fees,
-            account_sequence_retry_delay=account_sequence_retry_delay,
-            gas_adjustment=gas_adjustment,
-            base_gas=base_gas,
-            simulate_gas_from_start=simulate_gas_from_start,
-            max_retries=max_retries,
-            submission_jitter_secs=submission_jitter_secs,
-        )
-        # Jitter is a worker concern, not an RPC-client setting.
-        resolved_jitter = tx_settings.pop("submission_jitter_secs")
         client = AlloraRPCClient(
             wallet=AlloraWalletConfig(wallet=wallet_initialized),
             network=network,
             debug=debug,
-            **tx_settings,
+            **resolve_tx_settings_from_env(
+                fee_granter=fee_granter,
+                max_fees=max_fees,
+                account_sequence_retry_delay=account_sequence_retry_delay,
+                gas_adjustment=gas_adjustment,
+                base_gas=base_gas,
+                simulate_gas_from_start=simulate_gas_from_start,
+                max_retries=max_retries,
+            ),
         )
         return AlloraWorker[EventWorkerSubmissionWindowOpened, TInfererRunFnResult](
             use_case=Inferer(
@@ -235,7 +231,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             debug=debug,
             show_banner=show_banner,
             shared_sequence=shared_sequence,
-            submission_jitter_secs=resolved_jitter,
+            submission_jitter_secs=submission_jitter_secs,
         )
 
     @classmethod
@@ -305,23 +301,19 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                                         is not supported by the SDK's default implementations.
         """
         wallet_initialized = init_worker_wallet(wallet)
-        tx_settings = resolve_tx_settings_from_env(
-            fee_granter=fee_granter,
-            max_fees=max_fees,
-            account_sequence_retry_delay=account_sequence_retry_delay,
-            gas_adjustment=gas_adjustment,
-            base_gas=base_gas,
-            simulate_gas_from_start=simulate_gas_from_start,
-            max_retries=max_retries,
-            submission_jitter_secs=submission_jitter_secs,
-        )
-        # Jitter is a worker concern, not an RPC-client setting.
-        resolved_jitter = tx_settings.pop("submission_jitter_secs")
         client = AlloraRPCClient(
             wallet=AlloraWalletConfig(wallet=wallet_initialized),
             network=network,
             debug=debug,
-            **tx_settings,
+            **resolve_tx_settings_from_env(
+                fee_granter=fee_granter,
+                max_fees=max_fees,
+                account_sequence_retry_delay=account_sequence_retry_delay,
+                gas_adjustment=gas_adjustment,
+                base_gas=base_gas,
+                simulate_gas_from_start=simulate_gas_from_start,
+                max_retries=max_retries,
+            ),
         )
         return AlloraWorker[EventReputerSubmissionWindowOpened, InputValueBundle](
             use_case=Reputer(
@@ -345,7 +337,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             debug=debug,
             show_banner=show_banner,
             shared_sequence=shared_sequence,
-            submission_jitter_secs=resolved_jitter,
+            submission_jitter_secs=submission_jitter_secs,
         )
 
     @classmethod
@@ -413,23 +405,19 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             An instance of AlloraWorker configured as a forecaster
         """
         wallet_initialized = init_worker_wallet(wallet)
-        tx_settings = resolve_tx_settings_from_env(
-            fee_granter=fee_granter,
-            max_fees=max_fees,
-            account_sequence_retry_delay=account_sequence_retry_delay,
-            gas_adjustment=gas_adjustment,
-            base_gas=base_gas,
-            simulate_gas_from_start=simulate_gas_from_start,
-            max_retries=max_retries,
-            submission_jitter_secs=submission_jitter_secs,
-        )
-        # Jitter is a worker concern, not an RPC-client setting.
-        resolved_jitter = tx_settings.pop("submission_jitter_secs")
         client = AlloraRPCClient(
             wallet=AlloraWalletConfig(wallet=wallet_initialized),
             network=network,
             debug=debug,
-            **tx_settings,
+            **resolve_tx_settings_from_env(
+                fee_granter=fee_granter,
+                max_fees=max_fees,
+                account_sequence_retry_delay=account_sequence_retry_delay,
+                gas_adjustment=gas_adjustment,
+                base_gas=base_gas,
+                simulate_gas_from_start=simulate_gas_from_start,
+                max_retries=max_retries,
+            ),
         )
         return AlloraWorker[EventWorkerSubmissionWindowOpened, TForecasterRunFnResult](
             use_case=Forecaster(
@@ -453,7 +441,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             debug=debug,
             show_banner=show_banner,
             shared_sequence=shared_sequence,
-            submission_jitter_secs=resolved_jitter,
+            submission_jitter_secs=submission_jitter_secs,
         )
 
 
