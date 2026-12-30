@@ -1421,22 +1421,29 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         when the worker is cancelled during the wait, in which case the caller
         must not submit.
 
+        The nonce is recorded only once the wait has completed, so a cancelled
+        wait or a failed deadline lookup is retried by the next cycle. Until
+        then ``_claimed_nonces`` keeps overlapping cycles away.
+
         Must not be called while holding ``_submit_lock``: same-wallet workers
         share it, and a sleeping worker would block all of them.
         """
         if self.submission_jitter_secs <= 0 or nonce in self._jittered_nonces:
             return True
-        self._jittered_nonces.add(nonce)
 
         delay = await self._submission_jitter_delay(nonce)
-        if delay <= 0:
-            return not ctx.is_cancelled()
+        if delay > 0:
+            logger.info(
+                f"   Submission jitter: sleeping {delay:.2f}s before nonce {nonce} "
+                f"(topic={self.topic_id})"
+            )
+            if not await self._sleep_for_jitter(ctx, delay):
+                return False
+        if ctx.is_cancelled():
+            return False
 
-        logger.info(
-            f"   Submission jitter: sleeping {delay:.2f}s before nonce {nonce} "
-            f"(topic={self.topic_id})"
-        )
-        return await self._sleep_for_jitter(ctx, delay)
+        self._jittered_nonces.add(nonce)
+        return True
 
     @asynccontextmanager
     async def _submit_hold(self) -> AsyncIterator[async_timeout.Timeout]:

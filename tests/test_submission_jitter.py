@@ -223,6 +223,7 @@ async def test_zero_cap_skips_sleep_and_submits(height, monkeypatch):
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 100), timeout=5)
 
     sleeper.assert_not_awaited()
+    assert 100 in worker._jittered_nonces
     assert use_case.submit.await_args.args == (100, None)
 
 
@@ -312,13 +313,25 @@ async def test_deadline_programming_error_is_not_swallowed(monkeypatch):
     use_case.submission_timeout_height.side_effect = TypeError("bug")
     worker = _worker(use_case, submission_jitter_secs=5)
     _neutralize(worker, monkeypatch)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: 0.01)
 
     with pytest.raises(TypeError, match="bug"):
         await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
 
     use_case.submit.assert_not_awaited()
+    assert use_case.submission_timeout_height.await_count == 1
+    assert 7 not in worker._jittered_nonces
     assert not worker._claimed_nonces
     assert not worker._submit_lock.locked()
+
+    # The failed cycle left no marker, so the next one resolves the deadline
+    # again and submits.
+    use_case.submission_timeout_height.side_effect = None
+    await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
+
+    assert use_case.submission_timeout_height.await_count > 1
+    assert 7 in worker._jittered_nonces
+    assert use_case.submit.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -358,6 +371,7 @@ async def test_cancelling_worker_during_jitter_does_not_submit(monkeypatch):
 
     use_case.submit.assert_not_awaited()
     assert worker._ctx.is_cancelled()
+    assert 7 not in worker._jittered_nonces
 
 
 def _controlled_sleep(worker: AlloraWorker, monkeypatch):
@@ -385,7 +399,7 @@ async def test_cleanup_during_jitter_wakes_the_sleeper_without_submitting(monkey
 
     task = asyncio.create_task(worker._maybe_submit(ctx, 7))
     await asyncio.sleep(0.05)
-    assert 7 in worker._jittered_nonces
+    assert 7 in worker._claimed_nonces
     assert not task.done()
 
     await asyncio.wait_for(worker._cleanup(ctx), timeout=2)
@@ -393,6 +407,7 @@ async def test_cleanup_during_jitter_wakes_the_sleeper_without_submitting(monkey
 
     assert ctx.is_cancelled()
     use_case.submit.assert_not_awaited()
+    assert 7 not in worker._jittered_nonces
     assert not worker._claimed_nonces
 
 
