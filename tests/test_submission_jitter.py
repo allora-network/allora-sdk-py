@@ -15,10 +15,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from allora_sdk.rpc_client.client import resolve_submission_jitter_from_env
 from allora_sdk.rpc_client.tx_manager import FeeTier, TxTimeoutError
 from allora_sdk.utils import Context
 from allora_sdk.worker import worker as worker_mod
+from allora_sdk.worker.config import (
+    DEFAULT_SUBMISSION_JITTER_SECS,
+    resolve_submission_jitter_from_env,
+)
 from allora_sdk.worker.forecaster import Forecaster
 from allora_sdk.worker.inferer import Inferer
 from allora_sdk.worker.reputer import Reputer
@@ -116,7 +119,8 @@ def test_env_jitter_is_honored_only_when_arg_is_none(monkeypatch):
 
 def test_unset_env_disables_jitter(monkeypatch):
     monkeypatch.delenv("SUBMISSION_JITTER", raising=False)
-    assert resolve_submission_jitter_from_env(None) == 0.0
+    assert DEFAULT_SUBMISSION_JITTER_SECS == 0.0
+    assert resolve_submission_jitter_from_env(None) == DEFAULT_SUBMISSION_JITTER_SECS
 
 
 @pytest.mark.parametrize("bad", [-0.001, float("inf"), float("nan")])
@@ -128,6 +132,12 @@ def test_non_finite_or_negative_jitter_is_rejected(bad):
 def test_non_finite_env_jitter_is_rejected(monkeypatch):
     monkeypatch.setenv("SUBMISSION_JITTER", "inf")
     with pytest.raises(ValueError, match="submission_jitter_secs"):
+        resolve_submission_jitter_from_env(None)
+
+
+def test_garbage_env_jitter_names_the_variable(monkeypatch):
+    monkeypatch.setenv("SUBMISSION_JITTER", "soon")
+    with pytest.raises(ValueError, match="SUBMISSION_JITTER"):
         resolve_submission_jitter_from_env(None)
 
 

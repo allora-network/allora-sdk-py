@@ -34,7 +34,6 @@ from allora_sdk.rpc_client.protos.emissions.v10 import (
 from allora_sdk.rpc_client.protos.emissions.v9 import InputValueBundle
 from allora_sdk.rpc_client.client import (
     AlloraRPCClient,
-    resolve_submission_jitter_from_env,
     resolve_tx_settings_from_env,
 )
 from allora_sdk.rpc_client.client_websocket_events import EventAttributeCondition
@@ -48,6 +47,7 @@ from allora_sdk.worker.forecaster import Forecaster, TForecasterRunFn, TForecast
 from allora_sdk.worker.inferer import Inferer, SanityCheckConfig, TInfererRunFn, TInfererRunFnResult
 from allora_sdk.worker.reputer import Reputer, ReputerFn
 from allora_sdk.worker.autostake import AutoStakeConfig
+from allora_sdk.worker.config import resolve_submission_jitter_from_env
 from allora_sdk.worker.faucet import (
     DEVELOPER_PORTAL_URL,
     FORGE_API_KEY_PREFIX,
@@ -88,11 +88,6 @@ MIN_POLLING_INTERVAL_SECS = 5
 # polling rate, it does not gate any submission.
 DEFAULT_BLOCK_DURATION_SECS = 6.0
 
-# Opt-in random delay before the first submission for a nonce, spread across
-# processes that all wake on the same window-open event. The SDK default is 0
-# (off) so existing deployments keep their timing; the Allora off-chain node
-# defaults to 5 seconds.
-DEFAULT_SUBMISSION_JITTER_SECS = 0.0
 # Blocks kept free between the end of a jitter sleep and the submission
 # deadline: one to build and broadcast the payload, one for its inclusion.
 SUBMISSION_JITTER_HEADROOM_BLOCKS = 2

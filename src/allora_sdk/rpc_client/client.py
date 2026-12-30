@@ -10,7 +10,6 @@ provided it is given the appropriate configuration.
 """
 
 import asyncio
-import math
 import os
 import logging
 import time
@@ -103,27 +102,6 @@ def _env_number(name: str, cast: Callable[[str], Any]) -> Optional[Any]:
         return cast(value)
     except ValueError as exc:
         raise ValueError(f"environment variable {name} must be {cast.__name__}, got {value!r}") from exc
-
-
-def resolve_submission_jitter_from_env(value: Optional[float] = None) -> float:
-    """Resolve the worker's opt-in submission jitter in seconds.
-
-    Explicit argument wins, then ``SUBMISSION_JITTER``, then 0 (off). The SDK
-    deliberately defaults to 0 so existing deployments keep their timing; the
-    Allora off-chain node defaults to 5 seconds. Non-finite and negative values
-    are rejected because either would make the sleep meaningless or, for a
-    negative timeout, fire immediately.
-    """
-    if value is None:
-        value = _env_number("SUBMISSION_JITTER", float)
-    if value is None:
-        return 0.0
-    value = float(value)
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(
-            f"submission_jitter_secs must be a finite, non-negative number of seconds, got {value!r}"
-        )
-    return value
 
 
 def resolve_tx_settings_from_env(
