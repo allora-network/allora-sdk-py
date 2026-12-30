@@ -61,6 +61,7 @@ from allora_sdk.worker.types import (
     AlreadySubmittedError,
     StopQueue,
     SupportsAutoStake,
+    SupportsSubmissionDeadline,
     TQueueItem,
     TSubmissionWindowOpenEventType,
     UseCase,
@@ -1365,6 +1366,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         cases; None means the deadline is unknown. Use cases handle their own
         query failures, so an exception here is a bug and propagates.
         """
+        if isinstance(self.use_case, SupportsSubmissionDeadline):
+            return await self.use_case.submission_timeout_height(nonce)
+
+        # From Python 3.12 the protocol check ignores __getattr__, so a wrapper
+        # delegating to a supporting use case fails it.
         resolve = getattr(self.use_case, "submission_timeout_height", None)
         if resolve is None:
             return None

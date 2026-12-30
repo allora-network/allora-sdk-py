@@ -345,6 +345,21 @@ async def test_use_case_without_deadline_hook_draws_uncapped(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_deadline_is_resolved_through_a_delegating_wrapper():
+    class Wrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    inner = _role("inferer", _client_with_topic(worker_submission_window=10))
+    worker = _worker(Wrapper(inner), submission_jitter_secs=5)
+
+    assert await worker._submission_timeout_height(1000) == 1010
+
+
+@pytest.mark.asyncio
 async def test_unknown_height_draws_uncapped(monkeypatch):
     use_case = _use_case_returning(_landed())
     use_case.submission_timeout_height.return_value = 1001
