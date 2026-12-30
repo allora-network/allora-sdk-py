@@ -92,6 +92,8 @@ DEFAULT_BLOCK_DURATION_SECS = 6.0
 # Blocks kept free between the end of a jitter sleep and the submission
 # deadline: one to build and broadcast the payload, one for its inclusion.
 SUBMISSION_JITTER_HEADROOM_BLOCKS = 2
+# Shortest interval between latest-height reads while waiting out a jitter draw.
+SUBMISSION_JITTER_POLL_SECS = 0.5
 
 # Default per-cycle cap for inferer/forecaster unfulfilled nonce processing.
 DEFAULT_MAX_UNFULFILLED_WORKER_NONCES = 10
@@ -487,7 +489,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 submission for each nonce. Explicit argument wins, then
                 $SUBMISSION_JITTER, else 0 (off). The draw is capped at the
                 remaining submission window, less two blocks for broadcast
-                and inclusion, and aborted on shutdown.
+                and inclusion. The wait ends early if the chain reaches that
+                point sooner than estimated, and is aborted on shutdown.
             debug: Enable debug logging
         """
         if use_case is None:
@@ -1418,6 +1421,40 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             pass
         return not ctx.is_cancelled()
 
+    async def _wait_for_jitter_window(self, ctx: Context, nonce: int, delay: float) -> bool:
+        """Wait out ``delay``, or less if the chain nears the nonce's deadline.
+
+        ``delay`` was capped using an estimated block duration, so blocks that
+        arrive faster than estimated could use up the window mid-wait. Polling
+        the height ends the wait once only the reserved headroom is left. With
+        an unknown deadline the full delay is waited.
+
+        Returns True when it is time to submit, False when cancelled.
+        """
+        timeout_height = await self._submission_timeout_height(nonce)
+        if timeout_height is None:
+            return await self._sleep_for_jitter(ctx, delay)
+
+        latest_start_height = timeout_height - SUBMISSION_JITTER_HEADROOM_BLOCKS
+        loop = asyncio.get_running_loop()
+        wait_until = loop.time() + delay
+        while (remaining := wait_until - loop.time()) > 0:
+            if not await self._sleep_for_jitter(ctx, min(SUBMISSION_JITTER_POLL_SECS, remaining)):
+                return False
+            height = await self._height_within(wait_until - loop.time())
+            if height is not None and height >= latest_start_height:
+                break
+        return not ctx.is_cancelled()
+
+    async def _height_within(self, timeout: float) -> Optional[int]:
+        """Latest block height, or None if it cannot be read within ``timeout`` seconds."""
+        if timeout <= 0:
+            return None
+        try:
+            return await asyncio.wait_for(self._current_block_height(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+
     async def _apply_submission_jitter(self, ctx: Context, nonce: int) -> bool:
         """Take this nonce's one jitter sleep before payload construction.
 
@@ -1443,7 +1480,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 f"   Submission jitter: sleeping {delay:.2f}s before nonce {nonce} "
                 f"(topic={self.topic_id})"
             )
-            if not await self._sleep_for_jitter(ctx, delay):
+            if not await self._wait_for_jitter_window(ctx, nonce, delay):
                 return False
         if ctx.is_cancelled():
             return False

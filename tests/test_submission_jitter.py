@@ -147,7 +147,7 @@ async def test_zero_jitter_does_not_sleep(monkeypatch):
     worker = _worker(use_case, submission_jitter_secs=0)
     _neutralize(worker, monkeypatch)
     sleeper = AsyncMock(return_value=True)
-    monkeypatch.setattr(worker, "_sleep_for_jitter", sleeper)
+    monkeypatch.setattr(worker, "_wait_for_jitter_window", sleeper)
 
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
 
@@ -166,11 +166,11 @@ async def test_positive_jitter_sleeps_once_per_nonce_and_not_on_retry(monkeypatc
 
     delays: list[float] = []
 
-    async def fake_sleep(ctx, delay):
+    async def fake_wait(ctx, nonce, delay):
         delays.append(delay)
         return True
 
-    monkeypatch.setattr(worker, "_sleep_for_jitter", fake_sleep)
+    monkeypatch.setattr(worker, "_wait_for_jitter_window", fake_wait)
     # Unknown deadline: the draw is uncapped, matching the node fallback.
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
@@ -193,11 +193,11 @@ async def test_jitter_is_capped_at_remaining_submission_window(monkeypatch):
 
     delays: list[float] = []
 
-    async def fake_sleep(ctx, delay):
+    async def fake_wait(ctx, nonce, delay):
         delays.append(delay)
         return True
 
-    monkeypatch.setattr(worker, "_sleep_for_jitter", fake_sleep)
+    monkeypatch.setattr(worker, "_wait_for_jitter_window", fake_wait)
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     # Deadline 110, latest height 105, 2 blocks of headroom -> cap 3s.
@@ -217,7 +217,7 @@ async def test_zero_cap_skips_sleep_and_submits(height, monkeypatch):
     _set_heights(worker, height)
     _neutralize(worker, monkeypatch)
     sleeper = AsyncMock(return_value=True)
-    monkeypatch.setattr(worker, "_sleep_for_jitter", sleeper)
+    monkeypatch.setattr(worker, "_wait_for_jitter_window", sleeper)
 
     # Deadline 110: only the headroom, or nothing, is left.
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 100), timeout=5)
@@ -247,12 +247,12 @@ async def test_height_advancing_during_a_sleep_shrinks_the_next_cap(
     _neutralize(worker, monkeypatch)
     delays: list[float] = []
 
-    async def fake_sleep(ctx, delay):
+    async def fake_wait(ctx, nonce, delay):
         delays.append(delay)
         _set_heights(worker, 101 + blocks_per_sleep)
         return True
 
-    monkeypatch.setattr(worker, "_sleep_for_jitter", fake_sleep)
+    monkeypatch.setattr(worker, "_wait_for_jitter_window", fake_wait)
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     await asyncio.wait_for(worker._maybe_submit(worker._ctx), timeout=5)
@@ -389,16 +389,93 @@ async def test_cancelling_worker_during_jitter_does_not_submit(monkeypatch):
     assert 7 not in worker._jittered_nonces
 
 
+@pytest.mark.asyncio
+async def test_fast_blocks_end_the_jitter_wait_at_the_headroom(monkeypatch):
+    # At the estimated 6s per block the draw is capped at 48s, but the chain
+    # reaches 1010 - 2 = 1008 after two polls.
+    use_case = _use_case_returning(_landed())
+    use_case.submission_timeout_height.return_value = 1010
+    worker = _worker(use_case, submission_jitter_secs=60)
+    worker.block_duration_secs = 6.0
+    monkeypatch.setattr(worker_mod, "SUBMISSION_JITTER_POLL_SECS", 0.01)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+    heights = iter([1000, 1007, 1008])
+    marked_during_wait: list[bool] = []
+
+    async def current_height():
+        marked_during_wait.append(1000 in worker._jittered_nonces)
+        return next(heights)
+
+    monkeypatch.setattr(worker, "_current_block_height", current_height)
+
+    ready = await asyncio.wait_for(
+        worker._apply_submission_jitter(worker._ctx, 1000), timeout=2
+    )
+
+    assert ready
+    assert marked_during_wait == [False, False, False]
+    assert 1000 in worker._jittered_nonces
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("height", [1000, None])
+async def test_jitter_wait_runs_the_full_delay_before_the_headroom(height, monkeypatch):
+    use_case = _use_case_returning(_landed())
+    use_case.submission_timeout_height.return_value = 1010
+    worker = _worker(use_case, submission_jitter_secs=60)
+    monkeypatch.setattr(worker_mod, "SUBMISSION_JITTER_POLL_SECS", 0.01)
+    monkeypatch.setattr(worker, "_current_block_height", AsyncMock(return_value=height))
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    assert await worker._wait_for_jitter_window(worker._ctx, 1000, 0.1)
+    assert loop.time() - started >= 0.09
+
+
+@pytest.mark.asyncio
+async def test_slow_height_read_does_not_extend_the_jitter_wait(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    use_case.submission_timeout_height.return_value = 1010
+    worker = _worker(use_case, submission_jitter_secs=60)
+    monkeypatch.setattr(worker_mod, "SUBMISSION_JITTER_POLL_SECS", 0.01)
+
+    async def hang():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(worker, "_current_block_height", hang)
+
+    assert await asyncio.wait_for(
+        worker._wait_for_jitter_window(worker._ctx, 1000, 0.1), timeout=2
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_polled_jitter_wait_leaves_no_marker(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    use_case.submission_timeout_height.return_value = 1010
+    worker = _worker(use_case, submission_jitter_secs=60)
+    monkeypatch.setattr(worker, "_current_block_height", AsyncMock(return_value=1000))
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    task = asyncio.create_task(worker._apply_submission_jitter(worker._ctx, 1000))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    worker._ctx.cancel()
+
+    assert await asyncio.wait_for(task, timeout=2) is False
+    assert 1000 not in worker._jittered_nonces
+
+
 def _controlled_sleep(worker: AlloraWorker, monkeypatch):
     """Replace the jitter sleep with one the test starts and finishes."""
     started, finish = asyncio.Event(), asyncio.Event()
 
-    async def sleep(ctx, delay):
+    async def wait(ctx, nonce, delay):
         started.set()
         await finish.wait()
         return not ctx.is_cancelled()
 
-    monkeypatch.setattr(worker, "_sleep_for_jitter", sleep)
+    monkeypatch.setattr(worker, "_wait_for_jitter_window", wait)
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
     return started, finish
 
