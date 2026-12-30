@@ -20,7 +20,7 @@ from allora_sdk.rpc_client.chain_errors import is_already_submitted_code
 from allora_sdk.rpc_client.dec_canonical import canonicalize_dec
 from allora_sdk.rpc_client.tx_manager import FeeTier, TxError
 from allora_sdk.worker.context import RunContext
-from allora_sdk.worker.types import AlreadySubmittedError, StopQueue, TRunFn, UseCase, WorkerResult
+from allora_sdk.worker.types import AlreadySubmittedError, StopQueue, SupportsSubmissionDeadline, TRunFn, UseCase, WorkerResult
 from allora_sdk.worker.utils import is_block_not_ready, resolve_maybe_awaitable, resolve_topic, worker_submission_timeout_height
 from allora_sdk.worker.autostake import AutoStakeConfig, AutoStakeRole, process_autostake_rewards_settled, validate_autostake_config
 
@@ -341,3 +341,4 @@ class Inferer:
 
 
 _implements: type[UseCase[EventWorkerSubmissionWindowOpened, TInfererRunFnResult]] = Inferer
+_supports_deadline: type[SupportsSubmissionDeadline] = Inferer

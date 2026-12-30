@@ -27,7 +27,7 @@ from allora_sdk.rpc_client.chain_errors import is_already_submitted_code
 from allora_sdk.rpc_client.tx_manager import FeeTier, TxError, TxExpiredError
 from allora_sdk.rpc_client.dec_canonical import canonicalize_dec
 from allora_sdk.utils.format import uallo_to_allo
-from allora_sdk.worker.types import AlreadySubmittedError, TRunFn, UseCase, WorkerResult, RunContext
+from allora_sdk.worker.types import AlreadySubmittedError, SupportsSubmissionDeadline, TRunFn, UseCase, WorkerResult, RunContext
 from allora_sdk.worker.utils import resolve_maybe_awaitable, resolve_topic, reputer_submission_timeout_height
 
 logger = logging.getLogger("allora_sdk")
@@ -366,3 +366,4 @@ class Reputer:
 
 
 _implements: type[UseCase[EventReputerSubmissionWindowOpened, InputValueBundle]] = Reputer
+_supports_deadline: type[SupportsSubmissionDeadline] = Reputer

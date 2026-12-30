@@ -22,7 +22,7 @@ from allora_sdk.worker import worker as worker_mod
 from allora_sdk.worker.forecaster import Forecaster
 from allora_sdk.worker.inferer import Inferer
 from allora_sdk.worker.reputer import Reputer
-from allora_sdk.worker.types import WorkerResult
+from allora_sdk.worker.types import SupportsSubmissionDeadline, WorkerResult
 from allora_sdk.worker.worker import AlloraWorker
 
 
@@ -289,6 +289,26 @@ async def test_unavailable_topic_metadata_leaves_jitter_uncapped(role, monkeypat
 
     assert await worker.use_case.submission_timeout_height(1000) is None
     assert await worker._submission_jitter_delay(1000) == 5.0
+
+
+@pytest.mark.parametrize("role", ["inferer", "forecaster", "reputer"])
+def test_builtin_roles_support_submission_deadline(role):
+    assert isinstance(_role(role, MagicMock()), SupportsSubmissionDeadline)
+
+
+@pytest.mark.asyncio
+async def test_deadline_programming_error_is_not_swallowed(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    use_case.submission_timeout_height.side_effect = TypeError("bug")
+    worker = _worker(use_case, submission_jitter_secs=5)
+    _neutralize(worker, monkeypatch)
+
+    with pytest.raises(TypeError, match="bug"):
+        await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
+
+    use_case.submit.assert_not_awaited()
+    assert not worker._claimed_nonces
+    assert not worker._submit_lock.locked()
 
 
 @pytest.mark.asyncio

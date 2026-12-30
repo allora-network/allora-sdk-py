@@ -1366,17 +1366,14 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         """Last block at which this role's payload for ``nonce`` is accepted.
 
         Worker and reputer windows differ, so the use case owns the
-        calculation. ``submission_timeout_height`` is optional on custom use
-        cases; None means the deadline is unknown.
+        calculation. ``SupportsSubmissionDeadline`` is optional on custom use
+        cases; None means the deadline is unknown. Use cases handle their own
+        query failures, so an exception here is a bug and propagates.
         """
         resolve = getattr(self.use_case, "submission_timeout_height", None)
         if resolve is None:
             return None
-        try:
-            return await resolve(nonce)
-        except Exception as exc:
-            logger.debug(f"Could not resolve submission deadline for nonce {nonce}: {exc}")
-            return None
+        return await resolve(nonce)
 
     async def _submission_jitter_delay(self, nonce: int) -> float:
         """Draw this nonce's jitter sleep, capped short of its submission deadline.
