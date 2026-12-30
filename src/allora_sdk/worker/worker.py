@@ -15,6 +15,7 @@ import sys
 import time
 from textwrap import dedent, indent
 import traceback
+from contextlib import asynccontextmanager
 import logging
 from typing import Any, Generic, Optional, AsyncIterator, TypeVar
 
@@ -552,6 +553,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         # submitted_nonces because a nonce can stay open after a timeout and
         # must not sleep again on the recovery path.
         self._jittered_nonces = TimestampOrderedSet()
+        # Nonces a jittered cycle is waiting on or submitting. The wait does not
+        # hold the submit lock, so an overlapping cycle can select the same
+        # nonce; it leaves it to the owner rather than submitting it early.
+        self._claimed_nonces: set[int] = set()
         # True when the caller supplied a lock (multi-worker same-wallet). A
         # private per-worker lock does not need to serialize autostake.
         self._external_submit_lock = lock is not None
@@ -1422,10 +1427,13 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         """Take this nonce's one jitter sleep before payload construction.
 
         Whichever submission path (window event or polling) reaches a nonce
-        first takes the sleep; the other path sees the nonce in
-        ``_jittered_nonces`` and submits without sleeping again. Returns False
+        first takes the sleep; later cycles see the nonce in
+        ``_jittered_nonces`` and submit without sleeping again. Returns False
         when the worker is cancelled during the wait, in which case the caller
         must not submit.
+
+        Must not be called while holding ``_submit_lock``: same-wallet workers
+        share it, and a sleeping worker would block all of them.
         """
         if self.submission_jitter_secs <= 0 or nonce in self._jittered_nonces:
             return True
@@ -1441,17 +1449,18 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         )
         return await self._sleep_for_jitter(ctx, delay)
 
-    async def _maybe_submit(self, ctx: Context, nonce: Optional[int] = None):
-        await self._ensure_initialized()
+    @asynccontextmanager
+    async def _submit_hold(self) -> AsyncIterator[async_timeout.Timeout]:
+        """Hold ``_submit_lock`` for at most ``submit_hold_timeout_secs``.
 
-        if ctx.is_cancelled():
-            return
-
+        Exceeding the hold is logged and swallowed; callers check ``expired``
+        on the yielded timeout to tell that the work was abandoned.
+        """
         async with self._submit_lock:
             hold = async_timeout.timeout(self.submit_hold_timeout_secs)
             try:
                 async with hold:
-                    await self._maybe_submit_impl(ctx, nonce)
+                    yield hold
             except asyncio.TimeoutError:
                 # gRPC deadlines are also TimeoutError; only swallow our own.
                 if not hold.expired:
@@ -1460,10 +1469,61 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                     f"❌ Submission for topic {self.topic_id} exceeded {self.submit_hold_timeout_secs}s; abandoned"
                 )
 
-    async def _maybe_submit_impl(self, ctx: Context, nonce: Optional[int] = None):
-        """Core submission logic; must be called while holding _submit_lock."""
+    async def _maybe_submit(self, ctx: Context, nonce: Optional[int] = None):
+        """Submit every eligible open nonce, including ``nonce`` if given.
+
+        Without jitter, selection and submission share one lock hold. With
+        jitter, each phase takes its own hold and the waits happen between
+        them, so same-wallet workers can submit while this one sleeps.
+        """
+        await self._ensure_initialized()
+
         if ctx.is_cancelled():
             return
+
+        if self.submission_jitter_secs > 0:
+            await self._submit_with_jitter(ctx, nonce)
+            return
+
+        async with self._submit_hold():
+            await self._maybe_submit_impl(ctx, nonce)
+
+    async def _submit_with_jitter(self, ctx: Context, nonce: Optional[int]) -> None:
+        """Select nonces, then wait out each one's jitter with the lock released."""
+        selected: list[int] = []
+        async with self._submit_hold():
+            selected = await self._select_submission_nonces(ctx, nonce)
+
+        for selected_nonce in selected:
+            if selected_nonce in self._claimed_nonces:
+                continue
+            self._claimed_nonces.add(selected_nonce)
+            try:
+                if ctx.is_cancelled() or not await self._apply_submission_jitter(ctx, selected_nonce):
+                    return
+                async with self._submit_hold() as hold:
+                    # Both can change while waiting for the lock.
+                    if ctx.is_cancelled():
+                        return
+                    if selected_nonce in self.submitted_nonces:
+                        continue
+                    await self._submit_nonce(ctx, selected_nonce)
+                if hold.expired:
+                    return
+            finally:
+                self._claimed_nonces.discard(selected_nonce)
+
+    async def _maybe_submit_impl(self, ctx: Context, nonce: Optional[int] = None):
+        """Select and submit without jitter; must be called while holding _submit_lock."""
+        for selected_nonce in await self._select_submission_nonces(ctx, nonce):
+            if not self._ctx or self._ctx.is_cancelled():
+                break
+            await self._submit_nonce(ctx, selected_nonce)
+
+    async def _select_submission_nonces(self, ctx: Context, nonce: Optional[int] = None) -> list[int]:
+        """Pick this cycle's nonces, oldest first, without submitting; requires _submit_lock."""
+        if ctx.is_cancelled():
+            return []
 
         self._jittered_nonces.prune_older_than(24 * 60 * 60)
 
@@ -1477,7 +1537,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 f"grant forecast permission."
             )
             self.stop()
-            return
+            return []
 
         sequential = self.use_case.requires_sequential_nonces()
 
@@ -1491,7 +1551,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 # older one is still open, and submitting a newer nonce past
                 # an open older one loses the submission. Wait for the next cycle.
                 logger.warning(f"   Skipping this cycle for topic {self.topic_id}: open nonces unknown")
-                return
+                return []
             nonces = set()
 
         if sequential:
@@ -1506,132 +1566,121 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         logger.info(f"   Topic {self.topic_id}: unfulfilled nonces: {nonces_str}")
         logger.info(f"   Our unfulfilled nonces: {new_nonces_str}")
 
-        async def submit(nonce: int, account_seq: Optional[int]):
-            result = None
-            try:
-                # Each use case resolves its own topic and sizes its payload
-                # timeout from it, so the worker no longer carries the topic.
-                # Account sequence (including any shared hint) is owned by TxManager.
-                result = await self.use_case.submit(nonce, account_seq)
-                if isinstance(result, AlreadySubmittedError):
-                    logger.info(f"⚠️ Already submitted for this epoch: topic_id={self.topic_id} nonce={nonce} code={result.code}")
-                    self.submitted_nonces.add(nonce)
-
-                elif isinstance(result, TxExpiredError):
-                    # No broadcast is still outstanding: the window closed
-                    # before one could land, and the chain rejects expired txs.
-                    # The nonce is dead, so record it and stop re-processing it.
-                    # A broadcast whose inclusion is still unknown arrives as
-                    # TxTimeoutError and stays open.
-                    logger.warning(f"⚠️ Submission window closed before the payload landed: topic_id={self.topic_id} nonce={nonce} {str(result)}")
-                    self.submitted_nonces.add(nonce)
-
-                elif isinstance(result, TxError):
-                    if is_permission_denied_code(result.code):
-                        logger.error(
-                            f"❌ Permission denied submitting for this epoch: "
-                            f"topic_id={self.topic_id} nonce={nonce} "
-                            f"codespace={result.codespace} code={result.code} {str(result)}"
-                        )
-                    else:
-                        logger.error(
-                            f"❌ Error submitting for this epoch: "
-                            f"topic_id={self.topic_id} nonce={nonce} {str(result)}"
-                        )
-                    self.submitted_nonces.add(nonce)
-
-                elif isinstance(result, TxTimeoutError):
-                    logger.error(f"⚠️ Transaction timed out: topic_id={self.topic_id} nonce={nonce}")
-
-                elif isinstance(result, BaseException) and is_block_not_ready(result):
-                    # Transient: the node answering queries has not produced
-                    # this nonce's block yet. Deliberately do not record the
-                    # nonce -- the existing polling / window-event cycle
-                    # retries it, exactly like TxTimeoutError.
-                    logger.warning(
-                        f"⚠️ Block for nonce {nonce} is not produced yet; retrying: {result}"
-                    )
-
-                elif isinstance(result, PermissionQueryUnavailable):
-                    # Only the pre-broadcast permission query. A callback
-                    # TimeoutError is a normal Exception and records the nonce.
-                    logger.warning(
-                        f"⚠️ Permission query unavailable for topic {self.topic_id} "
-                        f"nonce {nonce}; retrying: {result}"
-                    )
-
-                elif isinstance(result, Exception):
-                    # Errors are returned, not raised: pass the traceback
-                    # explicitly (the only trace for custom use cases).
-                    logger.error(
-                        f"❌ Error submitting for nonce {nonce}: {type(result).__name__}: {result}",
-                        exc_info=(type(result), result, result.__traceback__),
-                    )
-                    self.submitted_nonces.add(nonce)
-
-                elif result:
-                    if self._chain_id == "allora-mainnet-1":
-                        explorer_url = f"https://explorer.allora.network/explorer/transactions/{result.tx_result.txhash}"
-                    elif self._chain_id == "allora-testnet-1":
-                        explorer_url = f"https://testnet.explorer.allora.network/explorer/transactions/{result.tx_result.txhash}"
-                    else:
-                        explorer_url = f"unknown (chain ID: {self._chain_id})"
-
-                    logger.info(f"✅ Successfully submitted: topic={self.topic_id} nonce={nonce}")
-                    logger.info(f"     - Transaction hash: {result.tx_result.txhash}")
-                    logger.info(f"     - View on explorer: {explorer_url}")
-                    self.submitted_nonces.add(nonce)
-
-                resp = await self.client.bank.query.balance(QueryBalanceRequest(address=self.address, denom="uallo"))
-                if resp.balance is None:
-                    logger.error(f"❌ Could not check balance for {self.address}")
-                    return
-
-                await self._log_balance()
-                # Detached: an accepted request polls for minutes, and this
-                # runs while holding the submit lock.
-                self._spawn_faucet_top_up()
-
-            except Exception as e:
-                logger.error(f"❌ Error submitting for nonce {nonce}: {e}")
-
-            finally:
-                # disallow unbounded growth of the nonce tracking set with a reasonable default
-                self.submitted_nonces.prune_older_than(24 * 60 * 60)
-
-                # inform whatever is listening about the result
-                if (
-                    not ctx.is_cancelled() and
-                    self._queue is not None and
-                    result is not None
-                ):
-                    await self._queue.put(result)
-
-        new_nonces = sorted(list(new_nonces))
-        if len(new_nonces) > self.max_unfulfilled_nonces:
-            skipped = len(new_nonces) - self.max_unfulfilled_nonces
+        selected = sorted(new_nonces)
+        if len(selected) > self.max_unfulfilled_nonces:
+            skipped = len(selected) - self.max_unfulfilled_nonces
             logger.warning(
                 f"   {skipped} old unfulfilled nonces skipped, submitting the latest {self.max_unfulfilled_nonces}"
             )
-            new_nonces = new_nonces[-self.max_unfulfilled_nonces:]
+            selected = selected[-self.max_unfulfilled_nonces:]
+        return selected
 
-        for nonce in new_nonces:
-            if not self._ctx or self._ctx.is_cancelled():
-                break
+    async def _submit_nonce(self, ctx: Context, nonce: int) -> None:
+        """Submit one nonce and record the outcome; requires _submit_lock."""
+        # TxManager resolves the account sequence at build time (and
+        # re-resolves it on its retries), applying any shared sequence hint
+        # there. Precomputing base_sequence + i here goes stale whenever an
+        # earlier submission ends without consuming a sequence.
+        logger.info(f"👉 Found new nonce {nonce} for topic {self.topic_id}, submitting...")
+        result = None
+        try:
+            # Each use case resolves its own topic and sizes its payload
+            # timeout from it, so the worker no longer carries the topic.
+            # Account sequence (including any shared hint) is owned by TxManager.
+            result = await self.use_case.submit(nonce, None)
+            if isinstance(result, AlreadySubmittedError):
+                logger.info(f"⚠️ Already submitted for this epoch: topic_id={self.topic_id} nonce={nonce} code={result.code}")
+                self.submitted_nonces.add(nonce)
 
-            # One jitter sleep per nonce, before the payload is built. The
-            # polling and websocket paths share this gate, so whichever gets
-            # here first takes the sleep and the other does not repeat it.
-            if not await self._apply_submission_jitter(ctx, nonce):
-                break
+            elif isinstance(result, TxExpiredError):
+                # No broadcast is still outstanding: the window closed
+                # before one could land, and the chain rejects expired txs.
+                # The nonce is dead, so record it and stop re-processing it.
+                # A broadcast whose inclusion is still unknown arrives as
+                # TxTimeoutError and stays open.
+                logger.warning(f"⚠️ Submission window closed before the payload landed: topic_id={self.topic_id} nonce={nonce} {str(result)}")
+                self.submitted_nonces.add(nonce)
 
-            # TxManager resolves the account sequence at build time (and
-            # re-resolves it on its retries), applying any shared sequence hint
-            # there. Precomputing base_sequence + i here goes stale whenever an
-            # earlier submission ends without consuming a sequence.
-            logger.info(f"👉 Found new nonce {nonce} for topic {self.topic_id}, submitting...")
-            await submit(nonce, None)
+            elif isinstance(result, TxError):
+                if is_permission_denied_code(result.code):
+                    logger.error(
+                        f"❌ Permission denied submitting for this epoch: "
+                        f"topic_id={self.topic_id} nonce={nonce} "
+                        f"codespace={result.codespace} code={result.code} {str(result)}"
+                    )
+                else:
+                    logger.error(
+                        f"❌ Error submitting for this epoch: "
+                        f"topic_id={self.topic_id} nonce={nonce} {str(result)}"
+                    )
+                self.submitted_nonces.add(nonce)
 
+            elif isinstance(result, TxTimeoutError):
+                logger.error(f"⚠️ Transaction timed out: topic_id={self.topic_id} nonce={nonce}")
+
+            elif isinstance(result, BaseException) and is_block_not_ready(result):
+                # Transient: the node answering queries has not produced
+                # this nonce's block yet. Deliberately do not record the
+                # nonce -- the existing polling / window-event cycle
+                # retries it, exactly like TxTimeoutError.
+                logger.warning(
+                    f"⚠️ Block for nonce {nonce} is not produced yet; retrying: {result}"
+                )
+
+            elif isinstance(result, PermissionQueryUnavailable):
+                # Only the pre-broadcast permission query. A callback
+                # TimeoutError is a normal Exception and records the nonce.
+                logger.warning(
+                    f"⚠️ Permission query unavailable for topic {self.topic_id} "
+                    f"nonce {nonce}; retrying: {result}"
+                )
+
+            elif isinstance(result, Exception):
+                # Errors are returned, not raised: pass the traceback
+                # explicitly (the only trace for custom use cases).
+                logger.error(
+                    f"❌ Error submitting for nonce {nonce}: {type(result).__name__}: {result}",
+                    exc_info=(type(result), result, result.__traceback__),
+                )
+                self.submitted_nonces.add(nonce)
+
+            elif result:
+                if self._chain_id == "allora-mainnet-1":
+                    explorer_url = f"https://explorer.allora.network/explorer/transactions/{result.tx_result.txhash}"
+                elif self._chain_id == "allora-testnet-1":
+                    explorer_url = f"https://testnet.explorer.allora.network/explorer/transactions/{result.tx_result.txhash}"
+                else:
+                    explorer_url = f"unknown (chain ID: {self._chain_id})"
+
+                logger.info(f"✅ Successfully submitted: topic={self.topic_id} nonce={nonce}")
+                logger.info(f"     - Transaction hash: {result.tx_result.txhash}")
+                logger.info(f"     - View on explorer: {explorer_url}")
+                self.submitted_nonces.add(nonce)
+
+            resp = await self.client.bank.query.balance(QueryBalanceRequest(address=self.address, denom="uallo"))
+            if resp.balance is None:
+                logger.error(f"❌ Could not check balance for {self.address}")
+                return
+
+            await self._log_balance()
+            # Detached: an accepted request polls for minutes, and this
+            # runs while holding the submit lock.
+            self._spawn_faucet_top_up()
+
+        except Exception as e:
+            logger.error(f"❌ Error submitting for nonce {nonce}: {e}")
+
+        finally:
+            # disallow unbounded growth of the nonce tracking set with a reasonable default
+            self.submitted_nonces.prune_older_than(24 * 60 * 60)
+
+            # inform whatever is listening about the result
+            if (
+                not ctx.is_cancelled() and
+                self._queue is not None and
+                result is not None
+            ):
+                await self._queue.put(result)
 
     def _select_sequential_nonce(self, open_nonces: set[int], event_nonce: Optional[int]) -> set[int]:
         """Pick the single nonce to submit when nonces must be handled in order.

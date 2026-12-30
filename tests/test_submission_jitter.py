@@ -319,6 +319,105 @@ async def test_cancelling_worker_during_jitter_does_not_submit(monkeypatch):
     assert worker._ctx.is_cancelled()
 
 
+def _controlled_sleep(worker: AlloraWorker, monkeypatch):
+    """Replace the jitter sleep with one the test starts and finishes."""
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def sleep(ctx, delay):
+        started.set()
+        await finish.wait()
+        return not ctx.is_cancelled()
+
+    monkeypatch.setattr(worker, "_sleep_for_jitter", sleep)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+    return started, finish
+
+
+@pytest.mark.asyncio
+async def test_submit_lock_is_free_during_jitter_and_held_during_submit(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=5)
+    _neutralize(worker, monkeypatch)
+    started, finish = _controlled_sleep(worker, monkeypatch)
+    locked_during_submit: list[bool] = []
+
+    async def submit(nonce, account_seq):
+        locked_during_submit.append(worker._submit_lock.locked())
+        return _landed()
+
+    use_case.submit.side_effect = submit
+    task = asyncio.create_task(worker._maybe_submit(worker._ctx, 7))
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    # A same-wallet worker sharing the lock can take it while this one sleeps,
+    # and the sleeper still waits its turn before submitting.
+    await asyncio.wait_for(worker._submit_lock.acquire(), timeout=1)
+    finish.set()
+    await asyncio.sleep(0.05)
+    use_case.submit.assert_not_awaited()
+    worker._submit_lock.release()
+
+    await asyncio.wait_for(task, timeout=2)
+    assert locked_during_submit == [True]
+    assert not worker._submit_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_cycle_does_not_submit_a_nonce_early_or_twice(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=5)
+    _neutralize(worker, monkeypatch)
+    started, finish = _controlled_sleep(worker, monkeypatch)
+
+    event_cycle = asyncio.create_task(worker._maybe_submit(worker._ctx, 7))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(worker._maybe_submit(worker._ctx), timeout=2)
+    use_case.submit.assert_not_awaited()
+
+    finish.set()
+    await asyncio.wait_for(event_cycle, timeout=2)
+    assert use_case.submit.await_count == 1
+    assert not worker._claimed_nonces
+
+
+@pytest.mark.asyncio
+async def test_nonce_recorded_during_jitter_is_not_submitted(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=5)
+    _neutralize(worker, monkeypatch)
+    started, finish = _controlled_sleep(worker, monkeypatch)
+
+    task = asyncio.create_task(worker._maybe_submit(worker._ctx, 7))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    worker.submitted_nonces.add(7)
+    finish.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    use_case.submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hold_timeout_excludes_jitter_and_still_bounds_submit(monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=5)
+    worker.submit_hold_timeout_secs = 0.1
+    _neutralize(worker, monkeypatch)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: 0.3)
+    submitting = asyncio.Event()
+
+    async def hang(nonce, account_seq):
+        submitting.set()
+        await asyncio.Event().wait()
+
+    use_case.submit.side_effect = hang
+    await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
+
+    assert submitting.is_set()
+    assert not worker._submit_lock.locked()
+    assert not worker._claimed_nonces
+    assert 7 not in worker.submitted_nonces
+
+
 @pytest.mark.asyncio
 async def test_constructor_resolves_env_jitter(monkeypatch):
     monkeypatch.setenv("SUBMISSION_JITTER", "1.5")

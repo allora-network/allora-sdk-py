@@ -171,9 +171,10 @@ inference_worker = AlloraWorker.inferer(
 
 `submission_jitter_secs` is applied once per nonce, before the payload is
 built, and only on the first submission path that reaches the nonce (websocket
-event or polling fallback). Transaction-level broadcast retries are not
-delayed. Set `SUBMISSION_JITTER` in the environment instead of passing the
-argument if you prefer; an explicit argument always wins.
+event or polling fallback). The wait does not hold the submission `lock`, so
+other workers sharing a wallet can submit in the meantime. Transaction-level
+broadcast retries are not delayed. Set `SUBMISSION_JITTER` in the environment
+instead of passing the argument if you prefer; an explicit argument always wins.
 
 ### Reputer Configuration
 
