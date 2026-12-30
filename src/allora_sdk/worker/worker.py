@@ -1483,15 +1483,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         )
 
     async def _sleep_for_jitter(self, ctx: Context, delay: float) -> bool:
-        """Sleep ``delay`` seconds unless ``ctx`` is cancelled first.
+        """Sleep ``delay`` seconds; False if ``ctx`` was cancelled meanwhile.
 
-        Returns True when the full delay elapsed, False when the worker was
-        cancelled, so shutdown does not wait out a jitter draw.
+        ``_apply_submission_jitter`` cancels this sleep on shutdown.
         """
-        try:
-            await asyncio.wait_for(ctx.wait_for_cancellation(), timeout=delay)
-        except asyncio.TimeoutError:
-            pass
+        await asyncio.sleep(delay)
         return not ctx.is_cancelled()
 
     async def _wait_for_jitter_window(self, ctx: Context, plan: JitterPlan) -> bool:
@@ -1503,6 +1499,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         reserved headroom is left.
 
         Returns True when it is time to submit, False when cancelled.
+        ``_apply_submission_jitter`` interrupts the wait on shutdown.
         """
         if plan.latest_start_height is None or not plan.deadline_reachable_during_delay():
             return await self._sleep_for_jitter(ctx, plan.delay)
@@ -1510,8 +1507,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         loop = asyncio.get_running_loop()
         wait_until = loop.time() + plan.delay
         while (remaining := wait_until - loop.time()) > 0:
-            if not await self._sleep_for_jitter(ctx, min(SUBMISSION_JITTER_POLL_SECS, remaining)):
-                return False
+            await asyncio.sleep(min(SUBMISSION_JITTER_POLL_SECS, remaining))
             height = await self._height_within(wait_until - loop.time())
             if height is not None and height >= plan.latest_start_height:
                 break
