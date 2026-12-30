@@ -491,6 +491,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 remaining submission window, less two blocks for broadcast
                 and inclusion. The wait ends early if the chain reaches that
                 point sooner than estimated, and is aborted on shutdown.
+                Chain lookups count against the delay, so the whole step takes
+                at most this long.
             debug: Enable debug logging
         """
         if use_case is None:
@@ -1379,8 +1381,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return None
         return await resolve(nonce)
 
-    async def _submission_jitter_delay(self, nonce: int) -> float:
-        """Draw this nonce's jitter sleep, capped short of its submission deadline.
+    async def _submission_jitter_delay(self, timeout_height: Optional[int]) -> float:
+        """Draw one jitter sleep, capped short of the deadline ``timeout_height``.
 
         ``SUBMISSION_JITTER_HEADROOM_BLOCKS`` are held back from the remaining
         window so the payload can still be built, broadcast and included.
@@ -1398,7 +1400,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if cap <= 0:
             return 0.0
 
-        timeout_height = await self._submission_timeout_height(nonce)
         if timeout_height is not None:
             height = await self._current_block_height()
             if height is not None:
@@ -1421,8 +1422,10 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             pass
         return not ctx.is_cancelled()
 
-    async def _wait_for_jitter_window(self, ctx: Context, nonce: int, delay: float) -> bool:
-        """Wait out ``delay``, or less if the chain nears the nonce's deadline.
+    async def _wait_for_jitter_window(
+        self, ctx: Context, timeout_height: Optional[int], delay: float
+    ) -> bool:
+        """Wait out ``delay``, or less if the chain nears ``timeout_height``.
 
         ``delay`` was capped using an estimated block duration, so blocks that
         arrive faster than estimated could use up the window mid-wait. Polling
@@ -1431,7 +1434,6 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
 
         Returns True when it is time to submit, False when cancelled.
         """
-        timeout_height = await self._submission_timeout_height(nonce)
         if timeout_height is None:
             return await self._sleep_for_jitter(ctx, delay)
 
@@ -1455,18 +1457,36 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         except asyncio.TimeoutError:
             return None
 
+    async def _draw_and_wait_jitter(self, ctx: Context, nonce: int) -> bool:
+        """Resolve the deadline, draw a delay and wait it out; False when cancelled."""
+        timeout_height = await self._submission_timeout_height(nonce)
+        delay = await self._submission_jitter_delay(timeout_height)
+        if delay <= 0:
+            return not ctx.is_cancelled()
+
+        logger.info(
+            f"   Submission jitter: sleeping {delay:.2f}s before nonce {nonce} "
+            f"(topic={self.topic_id})"
+        )
+        return await self._wait_for_jitter_window(ctx, timeout_height, delay)
+
     async def _apply_submission_jitter(self, ctx: Context, nonce: int) -> bool:
         """Take this nonce's one jitter sleep before payload construction.
 
         Whichever submission path (window event or polling) reaches a nonce
         first takes the sleep; later cycles see the nonce in
         ``_jittered_nonces`` and submit without sleeping again. Returns False
-        when the worker is cancelled during the wait, in which case the caller
-        must not submit.
+        when the worker is cancelled, in which case the caller must not submit.
 
-        The nonce is recorded only once the wait has completed, so a cancelled
-        wait or a failed deadline lookup is retried by the next cycle. Until
-        then ``_claimed_nonces`` keeps overlapping cycles away.
+        Chain lookups count against the jitter: the whole operation gets
+        ``submission_jitter_secs``, after which the nonce is ready to submit.
+        The operation is always drained before returning, so a stalled RPC
+        cannot outlive the caller's claim on the nonce or hold up shutdown.
+
+        The nonce is recorded once its jitter is complete or the budget is
+        spent. A cancelled wait or a failed deadline lookup is not recorded, so
+        the next cycle retries it. Until then ``_claimed_nonces`` keeps
+        overlapping cycles away.
 
         Must not be called while holding ``_submit_lock``: same-wallet workers
         share it, and a sleeping worker would block all of them.
@@ -1474,15 +1494,22 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if self.submission_jitter_secs <= 0 or nonce in self._jittered_nonces:
             return True
 
-        delay = await self._submission_jitter_delay(nonce)
-        if delay > 0:
-            logger.info(
-                f"   Submission jitter: sleeping {delay:.2f}s before nonce {nonce} "
-                f"(topic={self.topic_id})"
+        operation = asyncio.create_task(self._draw_and_wait_jitter(ctx, nonce))
+        cancellation = asyncio.create_task(ctx.wait_for_cancellation())
+        try:
+            done, _ = await asyncio.wait(
+                {operation, cancellation},
+                timeout=self.submission_jitter_secs,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-            if not await self._wait_for_jitter_window(ctx, nonce, delay):
-                return False
+        finally:
+            operation.cancel()
+            cancellation.cancel()
+            await asyncio.gather(operation, cancellation, return_exceptions=True)
+
         if ctx.is_cancelled():
+            return False
+        if operation in done and not operation.result():
             return False
 
         self._jittered_nonces.add(nonce)

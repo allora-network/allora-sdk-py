@@ -166,7 +166,7 @@ async def test_positive_jitter_sleeps_once_per_nonce_and_not_on_retry(monkeypatc
 
     delays: list[float] = []
 
-    async def fake_wait(ctx, nonce, delay):
+    async def fake_wait(ctx, timeout_height, delay):
         delays.append(delay)
         return True
 
@@ -193,7 +193,7 @@ async def test_jitter_is_capped_at_remaining_submission_window(monkeypatch):
 
     delays: list[float] = []
 
-    async def fake_wait(ctx, nonce, delay):
+    async def fake_wait(ctx, timeout_height, delay):
         delays.append(delay)
         return True
 
@@ -247,7 +247,7 @@ async def test_height_advancing_during_a_sleep_shrinks_the_next_cap(
     _neutralize(worker, monkeypatch)
     delays: list[float] = []
 
-    async def fake_wait(ctx, nonce, delay):
+    async def fake_wait(ctx, timeout_height, delay):
         delays.append(delay)
         _set_heights(worker, 101 + blocks_per_sleep)
         return True
@@ -271,7 +271,7 @@ async def test_worker_roles_cap_jitter_at_worker_window(role, monkeypatch):
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker.use_case.submission_timeout_height(1000) == 1010
-    assert await worker._submission_jitter_delay(1000) == 5.0
+    assert await worker._submission_jitter_delay(1010) == 5.0
 
 
 @pytest.mark.asyncio
@@ -287,7 +287,7 @@ async def test_reputer_caps_jitter_at_reputer_window_not_worker_window(monkeypat
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker.use_case.submission_timeout_height(1000) == 1108
-    assert await worker._submission_jitter_delay(1000) == 6.0
+    assert await worker._submission_jitter_delay(1108) == 6.0
 
 
 @pytest.mark.asyncio
@@ -299,7 +299,7 @@ async def test_unavailable_topic_metadata_leaves_jitter_uncapped(role, monkeypat
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
     assert await worker.use_case.submission_timeout_height(1000) is None
-    assert await worker._submission_jitter_delay(1000) == 5.0
+    assert await worker._submission_jitter_delay(None) == 5.0
 
 
 @pytest.mark.parametrize("role", ["inferer", "forecaster", "reputer"])
@@ -329,7 +329,7 @@ async def test_deadline_programming_error_is_not_swallowed(monkeypatch):
     use_case.submission_timeout_height.side_effect = None
     await asyncio.wait_for(worker._maybe_submit(worker._ctx, 7), timeout=5)
 
-    assert use_case.submission_timeout_height.await_count > 1
+    assert use_case.submission_timeout_height.await_count == 2
     assert 7 in worker._jittered_nonces
     assert use_case.submit.await_count == 1
 
@@ -341,7 +341,9 @@ async def test_use_case_without_deadline_hook_draws_uncapped(monkeypatch):
     worker = _worker(use_case, submission_jitter_secs=5)
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
-    assert await worker._submission_jitter_delay(1000) == 5.0
+    timeout_height = await worker._submission_timeout_height(1000)
+    assert timeout_height is None
+    assert await worker._submission_jitter_delay(timeout_height) == 5.0
 
 
 @pytest.mark.asyncio
@@ -362,14 +364,13 @@ async def test_deadline_is_resolved_through_a_delegating_wrapper():
 @pytest.mark.asyncio
 async def test_unknown_height_draws_uncapped(monkeypatch):
     use_case = _use_case_returning(_landed())
-    use_case.submission_timeout_height.return_value = 1001
     worker = _worker(use_case, submission_jitter_secs=5)
     worker.client.tendermint.query.get_latest_block = AsyncMock(
         side_effect=RuntimeError("down")
     )
     monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
 
-    assert await worker._submission_jitter_delay(1000) == 5.0
+    assert await worker._submission_jitter_delay(1001) == 5.0
 
 
 @pytest.mark.asyncio
@@ -413,6 +414,7 @@ async def test_fast_blocks_end_the_jitter_wait_at_the_headroom(monkeypatch):
     )
 
     assert ready
+    assert use_case.submission_timeout_height.await_count == 1
     assert marked_during_wait == [False, False, False]
     assert 1000 in worker._jittered_nonces
 
@@ -428,7 +430,7 @@ async def test_jitter_wait_runs_the_full_delay_before_the_headroom(height, monke
     loop = asyncio.get_running_loop()
 
     started = loop.time()
-    assert await worker._wait_for_jitter_window(worker._ctx, 1000, 0.1)
+    assert await worker._wait_for_jitter_window(worker._ctx, 1010, 0.1)
     assert loop.time() - started >= 0.09
 
 
@@ -445,7 +447,7 @@ async def test_slow_height_read_does_not_extend_the_jitter_wait(monkeypatch):
     monkeypatch.setattr(worker, "_current_block_height", hang)
 
     assert await asyncio.wait_for(
-        worker._wait_for_jitter_window(worker._ctx, 1000, 0.1), timeout=2
+        worker._wait_for_jitter_window(worker._ctx, 1010, 0.1), timeout=2
     )
 
 
@@ -466,11 +468,95 @@ async def test_cancelling_a_polled_jitter_wait_leaves_no_marker(monkeypatch):
     assert 1000 not in worker._jittered_nonces
 
 
+def _stalled_call() -> tuple[AsyncMock, asyncio.Event, asyncio.Event]:
+    """An RPC that never answers, with events for its start and its cancellation."""
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def stall(*_args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    return AsyncMock(side_effect=stall), started, cancelled
+
+
+def _stall_lookup(
+    worker: AlloraWorker, use_case: MagicMock, lookup: str
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Stall the deadline or the height query; return its start and cancel events."""
+    use_case.submission_timeout_height.return_value = 1010
+    call, started, cancelled = _stalled_call()
+    if lookup == "deadline":
+        use_case.submission_timeout_height = call
+    else:
+        worker.client.tendermint.query.get_latest_block = call
+    return started, cancelled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["deadline", "height"])
+async def test_cancelling_a_stalled_lookup_releases_the_nonce(lookup, monkeypatch):
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=60)
+    _neutralize(worker, monkeypatch)
+    started, cancelled = _stall_lookup(worker, use_case, lookup)
+
+    task = asyncio.create_task(worker._maybe_submit(worker._ctx, 7))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert 7 in worker._claimed_nonces
+    worker._ctx.cancel()
+    await asyncio.wait_for(task, timeout=1)
+
+    assert cancelled.is_set()
+    use_case.submit.assert_not_awaited()
+    assert 7 not in worker._jittered_nonces
+    assert not worker._claimed_nonces
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["deadline", "height"])
+async def test_stalled_lookup_cannot_extend_the_jitter_budget(lookup):
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=0.1)
+    _, cancelled = _stall_lookup(worker, use_case, lookup)
+    loop = asyncio.get_running_loop()
+
+    started_at = loop.time()
+    ready = await asyncio.wait_for(
+        worker._apply_submission_jitter(worker._ctx, 1000), timeout=2
+    )
+
+    assert ready
+    assert 0.09 <= loop.time() - started_at < 1
+    assert cancelled.is_set()
+    # The jitter is spent, so a retry of this nonce must not wait again.
+    assert 1000 in worker._jittered_nonces
+
+
+@pytest.mark.asyncio
+async def test_task_cancellation_drains_a_stalled_lookup():
+    use_case = _use_case_returning(_landed())
+    worker = _worker(use_case, submission_jitter_secs=60)
+    started, cancelled = _stall_lookup(worker, use_case, "height")
+
+    task = asyncio.create_task(worker._apply_submission_jitter(worker._ctx, 1000))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    assert cancelled.is_set()
+    assert 1000 not in worker._jittered_nonces
+
+
 def _controlled_sleep(worker: AlloraWorker, monkeypatch):
     """Replace the jitter sleep with one the test starts and finishes."""
     started, finish = asyncio.Event(), asyncio.Event()
 
-    async def wait(ctx, nonce, delay):
+    async def wait(ctx, timeout_height, delay):
         started.set()
         await finish.wait()
         return not ctx.is_cancelled()
