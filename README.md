@@ -172,10 +172,12 @@ inference_worker = AlloraWorker.inferer(
 
 `submission_jitter_secs` is applied once per nonce, before the payload is
 built, and only on the first submission path that reaches the nonce (websocket
-event or polling fallback). The wait does not hold the submission `lock`, so
-other workers sharing a wallet can submit in the meantime. Transaction-level
-broadcast retries are not delayed. Set `SUBMISSION_JITTER` in the environment
-instead of passing the argument if you prefer; an explicit argument always wins.
+event or polling fallback). The wait does not hold the shared `lock`, so other
+workers sharing that `asyncio.Lock` can submit in the meantime (sharing a wallet
+alone without a shared `lock` does not share `_submit_lock` or coordinate
+account sequences). Transaction-level broadcast retries are not delayed. Set
+`SUBMISSION_JITTER` in the environment instead of passing the argument if you
+prefer; an explicit argument always wins.
 
 Capping the delay at the submission window requires successful reads of both the
 topic's deadline metadata and the latest block height. If either is unavailable,

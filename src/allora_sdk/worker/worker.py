@@ -15,10 +15,11 @@ import sys
 import time
 from textwrap import dedent, indent
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 import logging
 from typing import Any, Generic, Optional, AsyncIterator, TypeVar
+from weakref import WeakKeyDictionary
 
 from allora_sdk.rpc_client.protos.cosmos.bank.v1beta1 import QueryBalanceRequest
 from allora_sdk.rpc_client.protos.cosmos.base.tendermint.v1beta1 import GetLatestBlockRequest
@@ -124,6 +125,19 @@ FAUCET_RETRY_AFTER_UNAVAILABLE_SECS = 15 * 60
 FAUCET_RETRY_AFTER_DISABLED_SECS = 60 * 60
 FAUCET_RETRY_AFTER_QUOTA_UNKNOWN_SECS = 60 * 60
 FAUCET_DRAIN_TIMEOUT_SECS = 5.0
+
+
+@dataclass
+class _SharedTopicNonces:
+    """In-flight claims and submitted nonces shared by workers on one submit lock."""
+
+    claimed: set[int] = field(default_factory=set)
+    submitted: TimestampOrderedSet = field(default_factory=TimestampOrderedSet)
+
+
+_SHARED_LOCK_NONCES: WeakKeyDictionary[
+    asyncio.Lock, dict[tuple[str, str, int], _SharedTopicNonces]
+] = WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -1619,30 +1633,75 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         async with self._submit_hold():
             await self._maybe_submit_impl(ctx, nonce)
 
+    def _shared_topic_nonces(self) -> Optional[_SharedTopicNonces]:
+        """Lock-scoped coordination state for workers sharing an external submit lock."""
+        if not self._external_submit_lock:
+            return None
+        by_topic = _SHARED_LOCK_NONCES.setdefault(self._submit_lock, {})
+        key = (self.address, str(self.use_case.name()), self.topic_id)
+        return by_topic.setdefault(key, _SharedTopicNonces())
+
+    def _is_nonce_submitted(self, nonce: int) -> bool:
+        if nonce in self.submitted_nonces:
+            return True
+        shared = self._shared_topic_nonces()
+        return shared is not None and nonce in shared.submitted
+
+    def _is_nonce_claimed(self, nonce: int) -> bool:
+        if nonce in self._claimed_nonces:
+            return True
+        shared = self._shared_topic_nonces()
+        return shared is not None and nonce in shared.claimed
+
+    def _claim_nonce(self, nonce: int) -> bool:
+        if self._is_nonce_claimed(nonce) or self._is_nonce_submitted(nonce):
+            return False
+        self._claimed_nonces.add(nonce)
+        shared = self._shared_topic_nonces()
+        if shared is not None:
+            shared.claimed.add(nonce)
+        return True
+
+    def _release_nonce_claim(self, nonce: int) -> None:
+        self._claimed_nonces.discard(nonce)
+        shared = self._shared_topic_nonces()
+        if shared is not None:
+            shared.claimed.discard(nonce)
+
+    def _record_submitted_nonce(self, nonce: int) -> None:
+        self.submitted_nonces.add(nonce)
+        shared = self._shared_topic_nonces()
+        if shared is not None:
+            shared.submitted.add(nonce)
+
     async def _submit_with_jitter(self, ctx: Context, nonce: Optional[int]) -> None:
         """Select nonces, then wait out each one's jitter with the lock released."""
-        selected: list[int] = []
+        claimed: list[int] = []
         async with self._submit_hold():
             selected = await self._select_submission_nonces(ctx, nonce)
+            for selected_nonce in selected:
+                if self._claim_nonce(selected_nonce):
+                    claimed.append(selected_nonce)
 
-        for selected_nonce in selected:
-            if selected_nonce in self._claimed_nonces:
-                continue
-            self._claimed_nonces.add(selected_nonce)
-            try:
-                if ctx.is_cancelled() or not await self._apply_submission_jitter(ctx, selected_nonce):
-                    return
-                async with self._submit_hold() as hold:
-                    # All of these can change while waiting for the lock.
-                    if ctx.is_cancelled() or self._shutting_down:
+        try:
+            for selected_nonce in claimed:
+                try:
+                    if ctx.is_cancelled() or not await self._apply_submission_jitter(ctx, selected_nonce):
                         return
-                    if selected_nonce in self.submitted_nonces:
-                        continue
-                    await self._submit_nonce(ctx, selected_nonce)
-                if hold.expired:
-                    return
-            finally:
-                self._claimed_nonces.discard(selected_nonce)
+                    async with self._submit_hold() as hold:
+                        # All of these can change while waiting for the lock.
+                        if ctx.is_cancelled() or self._shutting_down:
+                            return
+                        if self._is_nonce_submitted(selected_nonce):
+                            continue
+                        await self._submit_nonce(ctx, selected_nonce)
+                    if hold.expired:
+                        return
+                finally:
+                    self._release_nonce_claim(selected_nonce)
+        finally:
+            for remaining in claimed:
+                self._release_nonce_claim(remaining)
 
     async def _maybe_submit_impl(self, ctx: Context, nonce: Optional[int] = None):
         """Select and submit without jitter; must be called while holding _submit_lock."""
@@ -1688,8 +1747,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if sequential:
             new_nonces = self._select_sequential_nonce(nonces, nonce)
         else:
-            new_nonces = { n for n in nonces if n not in self.submitted_nonces }
-            if nonce is not None and nonce not in self.submitted_nonces:
+            new_nonces = {n for n in nonces if not self._is_nonce_submitted(n)}
+            if nonce is not None and not self._is_nonce_submitted(nonce):
                 new_nonces.add(nonce)
 
         nonces_str     = f"{nonces}" if len(nonces) > 0 else "-"
@@ -1721,7 +1780,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             result = await self.use_case.submit(nonce, None)
             if isinstance(result, AlreadySubmittedError):
                 logger.info(f"⚠️ Already submitted for this epoch: topic_id={self.topic_id} nonce={nonce} code={result.code}")
-                self.submitted_nonces.add(nonce)
+                self._record_submitted_nonce(nonce)
 
             elif isinstance(result, TxExpiredError):
                 # No broadcast is still outstanding: the window closed
@@ -1730,7 +1789,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 # A broadcast whose inclusion is still unknown arrives as
                 # TxTimeoutError and stays open.
                 logger.warning(f"⚠️ Submission window closed before the payload landed: topic_id={self.topic_id} nonce={nonce} {str(result)}")
-                self.submitted_nonces.add(nonce)
+                self._record_submitted_nonce(nonce)
 
             elif isinstance(result, TxError):
                 if is_permission_denied_code(result.code):
@@ -1744,7 +1803,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                         f"❌ Error submitting for this epoch: "
                         f"topic_id={self.topic_id} nonce={nonce} {str(result)}"
                     )
-                self.submitted_nonces.add(nonce)
+                self._record_submitted_nonce(nonce)
 
             elif isinstance(result, TxTimeoutError):
                 logger.error(f"⚠️ Transaction timed out: topic_id={self.topic_id} nonce={nonce}")
@@ -1773,7 +1832,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                     f"❌ Error submitting for nonce {nonce}: {type(result).__name__}: {result}",
                     exc_info=(type(result), result, result.__traceback__),
                 )
-                self.submitted_nonces.add(nonce)
+                self._record_submitted_nonce(nonce)
 
             elif result:
                 if self._chain_id == "allora-mainnet-1":
@@ -1786,7 +1845,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
                 logger.info(f"✅ Successfully submitted: topic={self.topic_id} nonce={nonce}")
                 logger.info(f"     - Transaction hash: {result.tx_result.txhash}")
                 logger.info(f"     - View on explorer: {explorer_url}")
-                self.submitted_nonces.add(nonce)
+                self._record_submitted_nonce(nonce)
 
             resp = await self.client.bank.query.balance(QueryBalanceRequest(address=self.address, denom="uallo"))
             if resp.balance is None:
@@ -1804,6 +1863,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         finally:
             # disallow unbounded growth of the nonce tracking set with a reasonable default
             self.submitted_nonces.prune_older_than(24 * 60 * 60)
+            shared = self._shared_topic_nonces()
+            if shared is not None:
+                shared.submitted.prune_older_than(24 * 60 * 60)
 
             # inform whatever is listening about the result
             if (
@@ -1827,7 +1889,7 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if not candidates:
             return set()
         oldest = min(candidates)
-        if oldest in self.submitted_nonces:
+        if self._is_nonce_submitted(oldest):
             newer = sorted(n for n in candidates if n > oldest)
             if newer:
                 logger.info(

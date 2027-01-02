@@ -48,7 +48,13 @@ def _landed() -> WorkerResult:
     return WorkerResult(submission={"y": 1.0}, tx_result=MagicMock(txhash="HASH"))
 
 
-def _worker(use_case, submission_jitter_secs: float = 0.0) -> AlloraWorker:
+def _worker(
+    use_case,
+    submission_jitter_secs: float = 0.0,
+    *,
+    lock: asyncio.Lock | None = None,
+    topic_id: int = 1,
+) -> AlloraWorker:
     client = MagicMock()
     client.network = MagicMock(faucet_url=None, forge_url=None)
     client.bank.query.balance = AsyncMock(
@@ -58,8 +64,9 @@ def _worker(use_case, submission_jitter_secs: float = 0.0) -> AlloraWorker:
         use_case=use_case,
         client=client,
         address="allo1test",
-        topic_id=1,
+        topic_id=topic_id,
         polling_interval=999,
+        lock=lock,
         submission_jitter_secs=submission_jitter_secs,
     )
     worker._initialized = True
@@ -100,19 +107,33 @@ def _neutralize(worker: AlloraWorker, monkeypatch) -> None:
     monkeypatch.setattr(worker, "_maybe_faucet_request", AsyncMock())
 
 
-@pytest.mark.parametrize("factory", ["inferer", "reputer", "forecaster"])
-def test_factories_expose_jitter_and_leave_it_unset(factory):
-    param = inspect.signature(getattr(AlloraWorker, factory)).parameters[
-        "submission_jitter_secs"
-    ]
-    assert param.default is None
+@pytest.mark.parametrize(
+    "entry_point",
+    [AlloraWorker.inferer, AlloraWorker.reputer, AlloraWorker.forecaster, AlloraWorker.__init__],
+)
+def test_entry_points_keep_jitter_as_final_optional_parameter(entry_point):
+    params = list(inspect.signature(entry_point).parameters.values())
+    assert params[-1].name == "submission_jitter_secs"
+    assert params[-1].default is None
 
 
-def test_constructor_leaves_jitter_unset():
-    param = inspect.signature(AlloraWorker.__init__).parameters[
-        "submission_jitter_secs"
-    ]
-    assert param.default is None
+@pytest.mark.parametrize(
+    "factory, callback",
+    [
+        ("inferer", lambda _ctx: 1.0),
+        ("reputer", lambda _ctx, _inf: 0.0),
+        ("forecaster", lambda _ctx: {}),
+    ],
+)
+def test_factories_forward_submission_jitter_secs(factory, callback, monkeypatch):
+    wallet = MagicMock()
+    wallet.address.return_value = "allo1factory"
+    monkeypatch.setattr(worker_mod, "init_worker_wallet", lambda _cfg: wallet)
+    monkeypatch.setattr(worker_mod, "AlloraRPCClient", lambda **_kwargs: MagicMock())
+
+    worker = getattr(AlloraWorker, factory)(callback, submission_jitter_secs=3.25)
+
+    assert worker.submission_jitter_secs == 3.25
 
 
 def test_env_jitter_is_honored_only_when_arg_is_none(monkeypatch):
@@ -862,6 +883,99 @@ async def test_hold_timeout_excludes_jitter_and_still_bounds_submit(monkeypatch)
     assert not worker._submit_lock.locked()
     assert not worker._claimed_nonces
     assert 7 not in worker.submitted_nonces
+
+
+@pytest.mark.asyncio
+async def test_shared_lock_prevents_duplicate_broadcast_across_same_topic_workers(
+    monkeypatch,
+):
+    shared_lock = asyncio.Lock()
+    use_case_a = _use_case_returning(_landed())
+    use_case_b = _use_case_returning(_landed())
+    worker_a = _worker(use_case_a, submission_jitter_secs=5, lock=shared_lock)
+    worker_b = _worker(use_case_b, submission_jitter_secs=5, lock=shared_lock)
+    _neutralize(worker_a, monkeypatch)
+    _neutralize(worker_b, monkeypatch)
+    started_a, finish_a = _controlled_sleep(worker_a, monkeypatch)
+    _controlled_sleep(worker_b, monkeypatch)
+
+    task_a = asyncio.create_task(worker_a._maybe_submit(worker_a._ctx, 7))
+    await asyncio.wait_for(started_a.wait(), timeout=2)
+
+    # Second worker sharing the same lock, wallet, role, and topic must not
+    # claim or broadcast the nonce while the first is sleeping.
+    await asyncio.wait_for(worker_b._maybe_submit(worker_b._ctx, 7), timeout=2)
+    use_case_b.submit.assert_not_awaited()
+
+    finish_a.set()
+    await asyncio.wait_for(task_a, timeout=2)
+    assert use_case_a.submit.await_count == 1
+
+    # Once submitted, the sibling worker still sees it as submitted.
+    await asyncio.wait_for(worker_b._maybe_submit(worker_b._ctx, 7), timeout=2)
+    use_case_b.submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shared_lock_skips_jittered_submit_after_non_jitter_sibling_submits(
+    monkeypatch,
+):
+    shared_lock = asyncio.Lock()
+    use_case_jitter = _use_case_returning(_landed())
+    use_case_immediate = _use_case_returning(_landed())
+    worker_jitter = _worker(use_case_jitter, submission_jitter_secs=5, lock=shared_lock)
+    worker_immediate = _worker(
+        use_case_immediate, submission_jitter_secs=0, lock=shared_lock
+    )
+    _neutralize(worker_jitter, monkeypatch)
+    _neutralize(worker_immediate, monkeypatch)
+    started, finish = _controlled_sleep(worker_jitter, monkeypatch)
+
+    task = asyncio.create_task(worker_jitter._maybe_submit(worker_jitter._ctx, 7))
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    await asyncio.wait_for(worker_immediate._maybe_submit(worker_immediate._ctx, 7), timeout=2)
+    assert use_case_immediate.submit.await_count == 1
+
+    finish.set()
+    await asyncio.wait_for(task, timeout=2)
+    use_case_jitter.submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shared_lock_does_not_block_different_topics_or_roles(monkeypatch):
+    shared_lock = asyncio.Lock()
+    use_case_infer = _use_case_returning(_landed())
+    use_case_forecast = _use_case_returning(_landed())
+    use_case_forecast.name.return_value = "forecaster"
+    use_case_other_topic = _use_case_returning(_landed())
+
+    worker_infer = _worker(
+        use_case_infer, submission_jitter_secs=5, lock=shared_lock, topic_id=1
+    )
+    worker_forecast = _worker(
+        use_case_forecast, submission_jitter_secs=0, lock=shared_lock, topic_id=1
+    )
+    worker_other_topic = _worker(
+        use_case_other_topic, submission_jitter_secs=0, lock=shared_lock, topic_id=2
+    )
+    for w in (worker_infer, worker_forecast, worker_other_topic):
+        _neutralize(w, monkeypatch)
+    started, finish = _controlled_sleep(worker_infer, monkeypatch)
+
+    task = asyncio.create_task(worker_infer._maybe_submit(worker_infer._ctx, 7))
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    await asyncio.wait_for(worker_forecast._maybe_submit(worker_forecast._ctx, 7), timeout=2)
+    await asyncio.wait_for(
+        worker_other_topic._maybe_submit(worker_other_topic._ctx, 7), timeout=2
+    )
+    finish.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    assert use_case_infer.submit.await_count == 1
+    assert use_case_forecast.submit.await_count == 1
+    assert use_case_other_topic.submit.await_count == 1
 
 
 @pytest.mark.asyncio
