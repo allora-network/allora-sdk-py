@@ -863,7 +863,7 @@ async def test_cleanup_cancels_in_flight_autostake_and_releases_lock():
     assert lock.locked()
     assert worker._autostake_tasks
 
-    ctx = _types.SimpleNamespace(cleanup=lambda: asyncio.sleep(0))
+    ctx = _types.SimpleNamespace(cancel=lambda: None, cleanup=lambda: asyncio.sleep(0))
     await asyncio.wait_for(worker._cleanup(ctx), timeout=2.0)
 
     assert cancelled == [1]

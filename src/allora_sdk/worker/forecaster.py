@@ -13,7 +13,7 @@ from allora_sdk.rpc_client.chain_errors import is_already_submitted_code
 from allora_sdk.rpc_client.dec_canonical import canonicalize_dec
 from allora_sdk.rpc_client.tx_manager import FeeTier, TxError
 from allora_sdk.worker.context import RunContext
-from allora_sdk.worker.types import AlreadySubmittedError, TRunFn, UseCase, WorkerResult
+from allora_sdk.worker.types import AlreadySubmittedError, SupportsSubmissionDeadline, TRunFn, UseCase, WorkerResult
 from allora_sdk.worker.utils import is_block_not_ready, resolve_maybe_awaitable, resolve_topic, worker_submission_timeout_height
 from allora_sdk.worker.autostake import AutoStakeConfig, AutoStakeRole, process_autostake_rewards_settled, validate_autostake_config
 
@@ -133,6 +133,15 @@ class Forecaster:
             self._topic_cache = await resolve_topic(self.client, self.topic_id)
         return self._topic_cache
 
+    async def submission_timeout_height(self, nonce: int) -> int | None:
+        """Last block at which a payload for ``nonce`` is accepted, or None if unknown."""
+        topic = await self._cached_topic()
+        if topic is None:
+            return None
+        return worker_submission_timeout_height(
+            nonce, int(getattr(topic, "worker_submission_window", 0) or 0)
+        )
+
     async def submit(self, nonce: int, account_seq: Optional[int]) -> WorkerResult[TForecasterRunFnResult] | TxError | Exception:
         try:
             if self.forecast_fn is None:
@@ -164,13 +173,7 @@ class Forecaster:
                 for addr, pred in sorted(forecasts_raw.items(), key=lambda kv: kv[0])
             ]
 
-            topic = await self._cached_topic()
-            timeout_height = (
-                worker_submission_timeout_height(
-                    nonce, int(getattr(topic, "worker_submission_window", 0) or 0)
-                )
-                if topic is not None else None
-            )
+            timeout_height = await self.submission_timeout_height(nonce)
 
             pending = await self.client.emissions.tx.insert_worker_payload(
                 topic_id=self.topic_id,
@@ -206,3 +209,4 @@ class Forecaster:
 
 
 _implements: type[UseCase[EventWorkerSubmissionWindowOpened, TForecasterRunFnResult]] = Forecaster
+_supports_deadline: type[SupportsSubmissionDeadline] = Forecaster

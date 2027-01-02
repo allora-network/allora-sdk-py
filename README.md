@@ -156,8 +156,34 @@ inference_worker = AlloraWorker.inferer(
     # Optional sanity check (default: enabled, 60s throttle)
     # sanity_check=SanityCheckConfig(enabled=False),  # disable
     # sanity_check=SanityCheckConfig(throttle_interval_seconds=30.0),
+
+    # Opt-in random delay before the first submission for each nonce, in
+    # seconds. Processes subscribed to the same topic all wake on the same
+    # window-open event; a uniform draw in [0, submission_jitter_secs) spreads
+    # their simulations and broadcasts instead of hitting the mempool at once.
+    # The draw is capped at the remaining submission window, less two blocks
+    # for broadcast and inclusion. The wait ends early if the chain reaches that
+    # point sooner than estimated, and is aborted on shutdown. The SDK default
+    # is 0 (off) to preserve existing timing; the Allora off-chain node defaults
+    # to 5 seconds. Falls back to $SUBMISSION_JITTER when the argument is None.
+    # submission_jitter_secs=5.0,
 )
 ```
+
+`submission_jitter_secs` is applied once per nonce, before the payload is
+built, and only on the first submission path that reaches the nonce (websocket
+event or polling fallback). The wait does not hold the shared `lock`, so other
+workers sharing that `asyncio.Lock` can submit in the meantime (sharing a wallet
+alone without a shared `lock` does not share `_submit_lock` or coordinate
+account sequences). Transaction-level broadcast retries are not delayed. Set
+`SUBMISSION_JITTER` in the environment instead of passing the argument if you
+prefer; an explicit argument always wins.
+
+Capping the delay at the submission window requires successful reads of both the
+topic's deadline metadata and the latest block height. If either is unavailable,
+the configured jitter is used without a window cap. Those lookups count against
+the delay: the draw is limited to what they leave of `submission_jitter_secs`, and
+when that budget runs out the worker proceeds to submit immediately.
 
 ### Reputer Configuration
 

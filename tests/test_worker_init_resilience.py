@@ -40,6 +40,7 @@ def _worker(fail_times: int = 0):
     w._optional_steps_running = False
     w._optional_steps_attempted = False
     w._startup_retry_task = None
+    w._jitter_tasks = set()
     w._faucet_task = None
     w._faucet_not_before = 0.0
     w._faucet_disabled = False
@@ -544,7 +545,7 @@ def test_cleanup_cancels_an_in_flight_startup_retry():
         w._spawn_startup_step_retry(None)
         await asyncio.wait_for(started.wait(), timeout=1.0)
 
-        ctx = _types.SimpleNamespace(cleanup=lambda: asyncio.sleep(0))
+        ctx = _types.SimpleNamespace(cancel=lambda: None, cleanup=lambda: asyncio.sleep(0))
         await asyncio.wait_for(w._cleanup(ctx), timeout=2.0)
 
         assert cancelled == [1], "the in-flight retry was not cancelled"
@@ -594,7 +595,7 @@ def test_no_replacement_retry_is_spawned_during_shutdown():
         w._spawn_startup_step_retry(None)
         await asyncio.wait_for(started.wait(), timeout=1.0)
 
-        ctx = _types.SimpleNamespace(cleanup=ctx_cleanup)
+        ctx = _types.SimpleNamespace(cancel=lambda: None, cleanup=ctx_cleanup)
         await asyncio.wait_for(w._cleanup(ctx), timeout=2.0)
 
         assert not spawned_during_shutdown, (

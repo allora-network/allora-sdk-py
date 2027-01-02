@@ -27,7 +27,7 @@ from allora_sdk.rpc_client.chain_errors import is_already_submitted_code
 from allora_sdk.rpc_client.tx_manager import FeeTier, TxError, TxExpiredError
 from allora_sdk.rpc_client.dec_canonical import canonicalize_dec
 from allora_sdk.utils.format import uallo_to_allo
-from allora_sdk.worker.types import AlreadySubmittedError, TRunFn, UseCase, WorkerResult, RunContext
+from allora_sdk.worker.types import AlreadySubmittedError, SupportsSubmissionDeadline, TRunFn, UseCase, WorkerResult, RunContext
 from allora_sdk.worker.utils import resolve_maybe_awaitable, resolve_topic, reputer_submission_timeout_height
 
 logger = logging.getLogger("allora_sdk")
@@ -152,6 +152,17 @@ class Reputer:
             self._topic_cache = await resolve_topic(self.client, self.topic_id)
         return self._topic_cache
 
+    async def submission_timeout_height(self, nonce: int) -> int | None:
+        """Last block at which a payload for ``nonce`` is accepted, or None if unknown."""
+        topic = await self._cached_topic()
+        if topic is None:
+            return None
+        return reputer_submission_timeout_height(
+            nonce,
+            int(getattr(topic, "ground_truth_lag", 0) or 0),
+            int(getattr(topic, "epoch_length", 0) or 0),
+        )
+
     async def submit(self, nonce: int, account_seq: Optional[int]) -> WorkerResult[InputValueBundle] | TxError | Exception:
         """Submit a reputer payload for the given nonce.
 
@@ -190,15 +201,7 @@ class Reputer:
         )
         loss_bundle.reputer = sender
 
-        topic = await self._cached_topic()
-        timeout_height = (
-            reputer_submission_timeout_height(
-                nonce,
-                int(getattr(topic, "ground_truth_lag", 0) or 0),
-                int(getattr(topic, "epoch_length", 0) or 0),
-            )
-            if topic is not None else None
-        )
+        timeout_height = await self.submission_timeout_height(nonce)
 
         try:
             pending = await self.client.emissions.tx.insert_reputer_payload(
@@ -363,3 +366,4 @@ class Reputer:
 
 
 _implements: type[UseCase[EventReputerSubmissionWindowOpened, InputValueBundle]] = Reputer
+_supports_deadline: type[SupportsSubmissionDeadline] = Reputer

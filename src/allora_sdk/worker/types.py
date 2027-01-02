@@ -53,3 +53,17 @@ class SupportsAutoStake(Protocol):
 @runtime_checkable
 class SupportsInitialStake(Protocol):
     async def maybe_initial_stake(self) -> None: ...
+
+
+@runtime_checkable
+class SupportsSubmissionDeadline(Protocol):
+    """Optional use-case capability: report when a nonce stops being accepted."""
+
+    async def submission_timeout_height(self, nonce: int) -> int | None:
+        """Last block at which a payload for ``nonce`` is accepted.
+
+        Return None when the deadline is unknown, including when the chain
+        query behind it failed. Anything raised is treated as a bug and is not
+        caught when resolving the deadline.
+        """
+        ...

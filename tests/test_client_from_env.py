@@ -95,6 +95,26 @@ def test_fee_granter_is_forwarded_when_set(monkeypatch):
     assert _fee_granter_from_env(monkeypatch, granter) == granter
 
 
+def test_from_env_ignores_worker_only_submission_jitter(monkeypatch):
+    # An RPC-only process sharing a worker's environment must not fail startup
+    # on a setting it never uses.
+    captured = {}
+
+    def _fake_init(self, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(AlloraRPCClient, "__init__", _fake_init)
+    monkeypatch.setenv("SUBMISSION_JITTER", "inf")
+
+    AlloraRPCClient.from_env(
+        network=AlloraNetworkConfig.testnet(),
+        wallet=AlloraWalletConfig(mnemonic=MNEMONIC),
+    )
+
+    assert captured
+    assert "submission_jitter_secs" not in captured
+
+
 def test_resolve_tx_settings_reads_env_for_unset_values(monkeypatch):
     monkeypatch.setenv("FEE_GRANTER", GRANTER)
     monkeypatch.setenv("GAS_ADJUSTMENT", "1.4")
