@@ -886,6 +886,122 @@ async def test_hold_timeout_excludes_jitter_and_still_bounds_submit(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_shared_lock_sibling_skips_jitter_completed_before_timeout(monkeypatch):
+    shared_lock = asyncio.Lock()
+    timeout = TxTimeoutError(message="broadcast timeout", tx_hash="HASH")
+    use_case_a = _use_case_returning(timeout)
+    use_case_b = _use_case_returning(_landed())
+    worker_a = _worker(use_case_a, submission_jitter_secs=5, lock=shared_lock)
+    worker_b = _worker(use_case_b, submission_jitter_secs=5, lock=shared_lock)
+    _neutralize(worker_a, monkeypatch)
+    _neutralize(worker_b, monkeypatch)
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    async def no_wait(ctx, plan):
+        return True
+
+    slept_b: list[float] = []
+
+    async def record_wait(ctx, plan):
+        slept_b.append(plan.delay)
+        return True
+
+    monkeypatch.setattr(worker_a, "_wait_for_jitter_window", no_wait)
+    monkeypatch.setattr(worker_b, "_wait_for_jitter_window", record_wait)
+
+    # A takes the jitter, then its broadcast times out and leaves nonce 7 open.
+    await asyncio.wait_for(worker_a._maybe_submit(worker_a._ctx, 7), timeout=2)
+
+    shared = worker_a._shared_topic_nonces()
+    assert shared is not None
+    assert 7 in worker_a._jittered_nonces
+    assert 7 in shared.jittered
+
+    # B recovers the same nonce and must submit without sleeping again.
+    await asyncio.wait_for(worker_b._maybe_submit(worker_b._ctx, 7), timeout=2)
+
+    assert worker_b._shared_topic_nonces() is shared
+    assert slept_b == []
+    assert use_case_b.submit.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "topic_id, chain_id",
+    [(2, "allora-testnet-1"), (1, "allora-mainnet-1")],
+)
+async def test_shared_jitter_is_scoped_to_topic_and_chain(
+    topic_id, chain_id, monkeypatch
+):
+    shared_lock = asyncio.Lock()
+    worker_a = _worker(
+        _use_case_returning(_landed()),
+        submission_jitter_secs=5,
+        lock=shared_lock,
+        topic_id=1,
+    )
+    worker_b = _worker(
+        _use_case_returning(_landed()),
+        submission_jitter_secs=5,
+        lock=shared_lock,
+        topic_id=topic_id,
+    )
+    worker_a._chain_id = "allora-testnet-1"
+    worker_b._chain_id = chain_id
+    monkeypatch.setattr(worker_mod.random, "uniform", lambda low, high: high)
+
+    async def no_wait(ctx, plan):
+        return True
+
+    slept_b: list[float] = []
+
+    async def record_wait(ctx, plan):
+        slept_b.append(plan.delay)
+        return True
+
+    monkeypatch.setattr(worker_a, "_wait_for_jitter_window", no_wait)
+    monkeypatch.setattr(worker_b, "_wait_for_jitter_window", record_wait)
+
+    assert await asyncio.wait_for(
+        worker_a._apply_submission_jitter(worker_a._ctx, 7), timeout=2
+    )
+    assert 7 in worker_a._shared_topic_nonces().jittered
+
+    shared_b = worker_b._shared_topic_nonces()
+    assert shared_b is not worker_a._shared_topic_nonces()
+    assert 7 not in shared_b.jittered
+
+    assert await asyncio.wait_for(
+        worker_b._apply_submission_jitter(worker_b._ctx, 7), timeout=2
+    )
+    assert slept_b == [pytest.approx(5.0, abs=0.5)]
+    assert 7 in worker_b._jittered_nonces
+
+
+def test_shared_topic_nonces_before_chain_resolution_uses_none_chain():
+    client = MagicMock()
+    client.network = MagicMock(chain_id=None)
+    lock = asyncio.Lock()
+    worker = AlloraWorker(
+        use_case=_use_case_returning(_landed()),
+        client=client,
+        address="allo1test",
+        topic_id=1,
+        lock=lock,
+        submission_jitter_secs=0,
+    )
+
+    assert worker._chain_id is None
+    shared = worker._shared_topic_nonces()
+
+    assert shared is not None
+    assert (None, "allo1test", "inferer", 1) in worker_mod._SHARED_LOCK_NONCES[lock]
+    assert worker_mod._SHARED_LOCK_NONCES[lock][
+        (None, "allo1test", "inferer", 1)
+    ] is shared
+
+
+@pytest.mark.asyncio
 async def test_shared_lock_prevents_duplicate_broadcast_across_same_topic_workers(
     monkeypatch,
 ):

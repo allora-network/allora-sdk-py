@@ -129,9 +129,10 @@ FAUCET_DRAIN_TIMEOUT_SECS = 5.0
 
 @dataclass
 class _SharedTopicNonces:
-    """In-flight claims and submitted nonces shared by workers on one submit lock."""
+    """In-flight claims, completed jitter, and submitted nonces shared by workers on one submit lock."""
 
     claimed: set[int] = field(default_factory=set)
+    jittered: TimestampOrderedSet = field(default_factory=TimestampOrderedSet)
     submitted: TimestampOrderedSet = field(default_factory=TimestampOrderedSet)
 
 
@@ -563,6 +564,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             tx_manager.shared_sequence = shared_sequence
 
         self._initialized = False
+        # Set by _resolve_chain_essentials; None until then so pre-init
+        # callers of _shared_topic_nonces use its chain-id fallback.
+        self._chain_id: Optional[str] = None
         self._init_lock = asyncio.Lock()
         self._startup_tasks = set()
         self._optional_steps_completed: set[str] = set()
@@ -1553,7 +1557,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
 
         Whichever submission path (window event or polling) reaches a nonce
         first takes the sleep; later cycles see the nonce in
-        ``_jittered_nonces`` and submit without sleeping again. Returns False
+        ``_jittered_nonces`` (or the shared ``jittered`` set, for siblings on
+        the same submit lock) and submit without sleeping again. Returns False
         when the worker is cancelled, in which case the caller must not submit.
 
         Chain lookups count against the jitter: the whole operation gets
@@ -1569,7 +1574,13 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         Must not be called while holding ``_submit_lock``: same-wallet workers
         share it, and a sleeping worker would block all of them.
         """
-        if self.submission_jitter_secs <= 0 or nonce in self._jittered_nonces:
+        if self.submission_jitter_secs <= 0:
+            return True
+
+        shared = self._shared_topic_nonces()
+        if nonce in self._jittered_nonces or (
+            shared is not None and nonce in shared.jittered
+        ):
             return True
 
         budget = self.submission_jitter_secs
@@ -1592,6 +1603,8 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return False
 
         self._jittered_nonces.add(nonce)
+        if shared is not None:
+            shared.jittered.add(nonce)
         return True
 
     @asynccontextmanager
@@ -1646,18 +1659,21 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         return by_topic.setdefault(key, _SharedTopicNonces())
 
     def _is_nonce_submitted(self, nonce: int) -> bool:
+        """Whether this worker or a sibling on the shared submit lock already submitted ``nonce``."""
         if nonce in self.submitted_nonces:
             return True
         shared = self._shared_topic_nonces()
         return shared is not None and nonce in shared.submitted
 
     def _is_nonce_claimed(self, nonce: int) -> bool:
+        """Whether this worker or a sibling on the shared submit lock is handling ``nonce``."""
         if nonce in self._claimed_nonces:
             return True
         shared = self._shared_topic_nonces()
         return shared is not None and nonce in shared.claimed
 
     def _claim_nonce(self, nonce: int) -> bool:
+        """Claim ``nonce`` for this cycle, returning False if it is claimed or already submitted."""
         if self._is_nonce_claimed(nonce) or self._is_nonce_submitted(nonce):
             return False
         self._claimed_nonces.add(nonce)
@@ -1667,12 +1683,14 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         return True
 
     def _release_nonce_claim(self, nonce: int) -> None:
+        """Release this worker's claim on ``nonce`` and clear it from the shared set."""
         self._claimed_nonces.discard(nonce)
         shared = self._shared_topic_nonces()
         if shared is not None:
             shared.claimed.discard(nonce)
 
     def _record_submitted_nonce(self, nonce: int) -> None:
+        """Record ``nonce`` as submitted locally and for siblings on the shared submit lock."""
         self.submitted_nonces.add(nonce)
         shared = self._shared_topic_nonces()
         if shared is not None:
@@ -1720,6 +1738,9 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
             return []
 
         self._jittered_nonces.prune_older_than(24 * 60 * 60)
+        shared = self._shared_topic_nonces()
+        if shared is not None:
+            shared.jittered.prune_older_than(24 * 60 * 60)
 
         can_submit = await self.use_case.worker_is_whitelisted()
         if not can_submit:
