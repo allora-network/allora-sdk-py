@@ -943,12 +943,13 @@ async def test_shared_lock_skips_jittered_submit_after_non_jitter_sibling_submit
 
 
 @pytest.mark.asyncio
-async def test_shared_lock_does_not_block_different_topics_or_roles(monkeypatch):
+async def test_shared_lock_does_not_block_different_topics_roles_or_chains(monkeypatch):
     shared_lock = asyncio.Lock()
     use_case_infer = _use_case_returning(_landed())
     use_case_forecast = _use_case_returning(_landed())
     use_case_forecast.name.return_value = "forecaster"
     use_case_other_topic = _use_case_returning(_landed())
+    use_case_other_chain = _use_case_returning(_landed())
 
     worker_infer = _worker(
         use_case_infer, submission_jitter_secs=5, lock=shared_lock, topic_id=1
@@ -959,8 +960,14 @@ async def test_shared_lock_does_not_block_different_topics_or_roles(monkeypatch)
     worker_other_topic = _worker(
         use_case_other_topic, submission_jitter_secs=0, lock=shared_lock, topic_id=2
     )
+    worker_other_chain = _worker(
+        use_case_other_chain, submission_jitter_secs=0, lock=shared_lock, topic_id=1
+    )
     for w in (worker_infer, worker_forecast, worker_other_topic):
         _neutralize(w, monkeypatch)
+        w._chain_id = "allora-testnet-1"
+    _neutralize(worker_other_chain, monkeypatch)
+    worker_other_chain._chain_id = "allora-mainnet-1"
     started, finish = _controlled_sleep(worker_infer, monkeypatch)
 
     task = asyncio.create_task(worker_infer._maybe_submit(worker_infer._ctx, 7))
@@ -970,12 +977,16 @@ async def test_shared_lock_does_not_block_different_topics_or_roles(monkeypatch)
     await asyncio.wait_for(
         worker_other_topic._maybe_submit(worker_other_topic._ctx, 7), timeout=2
     )
+    await asyncio.wait_for(
+        worker_other_chain._maybe_submit(worker_other_chain._ctx, 7), timeout=2
+    )
     finish.set()
     await asyncio.wait_for(task, timeout=2)
 
     assert use_case_infer.submit.await_count == 1
     assert use_case_forecast.submit.await_count == 1
     assert use_case_other_topic.submit.await_count == 1
+    assert use_case_other_chain.submit.await_count == 1
 
 
 @pytest.mark.asyncio

@@ -136,7 +136,7 @@ class _SharedTopicNonces:
 
 
 _SHARED_LOCK_NONCES: WeakKeyDictionary[
-    asyncio.Lock, dict[tuple[str, str, int], _SharedTopicNonces]
+    asyncio.Lock, dict[tuple[Optional[str], str, str, int], _SharedTopicNonces]
 ] = WeakKeyDictionary()
 
 
@@ -1638,7 +1638,11 @@ class AlloraWorker(Generic[SubmissionWindowOpenEventType, WorkerFnReturnType]):
         if not self._external_submit_lock:
             return None
         by_topic = _SHARED_LOCK_NONCES.setdefault(self._submit_lock, {})
-        key = (self.address, str(self.use_case.name()), self.topic_id)
+        chain_id = self._chain_id
+        if chain_id is None:
+            net = getattr(self.client, "network", None)
+            chain_id = getattr(net, "chain_id", None)
+        key = (chain_id, self.address, str(self.use_case.name()), self.topic_id)
         return by_topic.setdefault(key, _SharedTopicNonces())
 
     def _is_nonce_submitted(self, nonce: int) -> bool:
